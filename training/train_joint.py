@@ -284,6 +284,8 @@ def main():
     ap.add_argument("--keep_ckpt", type=int, default=1, help="mid-run checkpoints kept (the newest N)")
     ap.add_argument("--save_opt", type=int, default=1, help="include the optimiser state (exact resume)")
     ap.add_argument("--ckpt_dir", default=None, help="mid-run checkpoint dir (default <out_dir>/ckpt)")
+    ap.add_argument("--skip_oom", type=int, default=0, help="skip a batch that runs out of GPU memory (logged) "
+                                                           "instead of crashing")
     ap.add_argument("--resume", default=None, help="a --save_every checkpoint: continue the run from its step (same flags)")
     ap.add_argument("--dry_run", type=int, default=0, help="CPU: build every stream and one epoch of batches, collate "
                                                            "a sample, report counts and lengths, exit (no model)")
@@ -446,37 +448,47 @@ def main():
 
     model.train()
     for step, k in enumerate(kinds[start:], start + 1):
-        if k == "t":
-            batch = next(st)
-            mm = mismatched_rows(typed, rng, round(len(batch) * a.mismatch), by_src,
-                                 *((max(state_len(r) for r, _ in batch), batch) if MAX_TOKENS else ()))
-            pg = [typed_pack(r["state"], its) for r, its in batch] + [typed_pack(s, its, opts=False) for s, its in mm]
-            items = [its for _, its in batch] + [its for _, its in mm]
-            res, ul = run_typed(model, ans, col_t, *zip(*pg), items, DEV)
-            flat = [it for _, its in batch for it in its]
-            l_ans = typed_loss(res, flat)
-            if a.typed_stance:
-                l_ans = l_ans + a.typed_stance * typed_stance_loss(res, flat, bool(a.stance_undet))
-            y = torch.tensor([0.0] * sum(len(its) for _, its in batch) + [1.0] * sum(len(its) for _, its in mm),
-                             device=DEV)
-            l_rel = F.binary_cross_entropy_with_logits(ul.float(), y)
-            loss = l_ans + a.w_rel * l_rel
-            acc["ans"].append(l_ans.item())
-            acc["relv"].append(l_rel.item())
-        else:
-            b = col_e(next(se)) if k == "e" else col_r(next(sr) if k == "r" else next(sc))
-            if k == "c":   # supervise only the refute (CONFLICT) state channel
-                b = JE.conflict_only(b)
-            b = to(b, DEV)
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
-                out = model(b)
-            loss, l_r, l_e = roles_loss(out, b, CHANS, a.ev_weight, a.loc_weight)
-            if k == "c":   # contradiction-only pairs: evidence supervision only; their single label must not train stance
-                loss = loss - F.cross_entropy(out["rel"], b["labels"])
-            loss = a.w_nli * loss
-            acc[f"{k}_rel"].append(l_r.item())
-            acc[f"{k}_ev"].append(l_e.item())
-        loss.backward()
+        try:
+            if k == "t":
+                batch = next(st)
+                mm = mismatched_rows(typed, rng, round(len(batch) * a.mismatch), by_src,
+                                     *((max(state_len(r) for r, _ in batch), batch) if MAX_TOKENS else ()))
+                pg = [typed_pack(r["state"], its) for r, its in batch] + [typed_pack(s, its, opts=False) for s, its in mm]
+                items = [its for _, its in batch] + [its for _, its in mm]
+                res, ul = run_typed(model, ans, col_t, *zip(*pg), items, DEV)
+                flat = [it for _, its in batch for it in its]
+                l_ans = typed_loss(res, flat)
+                if a.typed_stance:
+                    l_ans = l_ans + a.typed_stance * typed_stance_loss(res, flat, bool(a.stance_undet))
+                y = torch.tensor([0.0] * sum(len(its) for _, its in batch) + [1.0] * sum(len(its) for _, its in mm),
+                                 device=DEV)
+                l_rel = F.binary_cross_entropy_with_logits(ul.float(), y)
+                loss = l_ans + a.w_rel * l_rel
+                acc["ans"].append(l_ans.item())
+                acc["relv"].append(l_rel.item())
+            else:
+                b = col_e(next(se)) if k == "e" else col_r(next(sr) if k == "r" else next(sc))
+                if k == "c":   # supervise only the refute (CONFLICT) state channel
+                    b = JE.conflict_only(b)
+                b = to(b, DEV)
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
+                    out = model(b)
+                loss, l_r, l_e = roles_loss(out, b, CHANS, a.ev_weight, a.loc_weight)
+                if k == "c":   # contradiction-only pairs: evidence supervision only; their single label must not train stance
+                    loss = loss - F.cross_entropy(out["rel"], b["labels"])
+                loss = a.w_nli * loss
+                acc[f"{k}_rel"].append(l_r.item())
+                acc[f"{k}_ev"].append(l_e.item())
+            loss.backward()
+        except torch.OutOfMemoryError:   # --skip_oom: drop one oversized batch instead of killing the run
+            if not a.skip_oom:
+                raise
+            loss = out = b = res = ul = l_ans = l_rel = l_r = l_e = None
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            print(f"[{a.name}] step {step} ({k}): out of memory, batch skipped", flush=True)
+            sched.step()
+            continue
         torch.nn.utils.clip_grad_norm_(list(model.parameters()) + list(ans.parameters()), 1.0)
         opt.step()
         sched.step()

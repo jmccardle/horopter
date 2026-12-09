@@ -40,6 +40,10 @@ The research paths are relative to the research repository root.
 | `training/build_adapter_data.py` | `experiments/v3/e24_dryrun_router/build_data.py` | |
 | `training/fit_abstain_head.py` | `experiments/v3/e35_abstention_head/features.py` + `export_head.py` (+ `Head` from `train_eval.py`) | subcommands `features` and `fit` |
 | `training/data/*.py` | `experiments/v3/e38_effort_probes/{policy_gen,node_data,check_v2_data,cf_pairs,compile_real}.py`, `experiments/v3/e39_beta2_data/build_prod2.py`, `experiments/v3/e34_production_data/{build,lengths,common}.py` (+ `caps.json`) | data builders and generators |
+| `training/data/policy_gen3.py`, `training/data/build_prod3.py` | `experiments/v3/e47_beta3_data/{policy_gen3,build_prod3}.py` | `--data_root`, `--bench`, `--sharc` arguments; the E40 ShARC constants come from `eval/e40_build_sets.py` |
+| `training/check_prod3.py` | new | rebuilds `prod3` and compares hashes with a reference build |
+| `training/extract/{cats,score,gen}.py`, `train_extract.py` | `experiments/v3/e43_extract/` (same names) | data under `$HOROPTER_EXTRACT_DATA`; `gen.py` endpoints only from `E43_LLM` |
+| `training/extract/{gen_punct,train_punct}.py`, `gen_ha.py` | `experiments/v3/e56_span_punct/`, `e56b_hard_absent/` | same |
 | `training/tools/llm_fanout.py` | `experiments/v3/e21_xavier_compute/xq.py` | endpoints come only from a JSON file or URLs given as an argument |
 | `training/recipes/beta2.md`, `prod2_manifest.json` | `e39_beta2_data/retrain_b2_400m.sh`, `gate_then_1b.sh`, `data/v3/prod2/manifest.json` | the recipe; the manifest is copied without data |
 

@@ -37,6 +37,13 @@ Of the 12,002 policy rows, 5,680 are decided, 3,082 end in more_info, 2,228 in a
 
 The 0.4B bank also has `router_q`, an optional router for `--route_layout question`.
 
-## Not yet in this repo
+## Code
 
-The beta-3 data builders (`policy_gen3.py`, `build_prod3.py`), the `--skip_oom` flag of `train_joint.py` and the `extract` trainer are still in the research repo (experiments E47, E43, E56, E56b). They will be ported here the same way as the beta-2 builders ([PORTING.md](../../docs/PORTING.md)), with a byte-identity check of the rebuilt `prod3`.
+- `training/data/policy_gen3.py` and `training/data/build_prod3.py` build `prod3` (experiment E47). `training/check_prod3.py` rebuilds it
+  and compares it with a reference build. Against the build the beta-3 runs used, the pool, the targets, the lengths, the
+  evidence file and the manifest are byte-identical (compressed files after decompression: gzip headers carry a timestamp).
+- `training/train_joint.py --skip_oom 1` drops a batch that runs out of GPU memory, with a log line.
+- `training/extract/` holds the extract adapter: `gen.py` (E43 typed documents; needs llama-server endpoints in `E43_LLM`),
+  `gen_punct.py` (E56), `gen_ha.py` (E56b), `train_extract.py` (E43) and `train_punct.py` (E56 / E56b), `score.py`, `cats.py`.
+  Data goes under `$HOROPTER_EXTRACT_DATA` (default `$HOROPTER_DATA/data/v3/extract`). `gen_punct.py` and `gen_ha.py` reproduce
+  the research data files byte for byte.
