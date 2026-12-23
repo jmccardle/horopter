@@ -1,6 +1,16 @@
-# Fast path (`horopter.fast`, `python -m horopter.server --fast`)
+# Fast path (`horopter.fast`)
 
-The fast path serves the same answers as the release path, up to bf16 rounding on a GPU and exactly on a CPU. On a GPU it is 3–19× faster; on a CPU it is 2–26× faster for a state that has been seen before. Measured 2026-10-21.
+The fast path serves the same answers as the plain path, up to bf16 rounding (on a CPU only the cached state is rounded; `kv_dtype=torch.float32` is exact). On a GPU it is 3–19× faster; on a CPU it is 2–26× faster for a state that has been seen before. Measured 2026-10-21.
+
+## When it runs
+
+| `horopter.local(fast=...)` | server | what runs |
+|---|---|---|
+| `None` (default) | no flag | the best path for this machine: the fast path, with the pieces it supports |
+| `True` | `--fast` | the fast path, or an error |
+| `False` | `--no-fast` | the plain path |
+
+The plain path is worth choosing for a script that asks a few questions and exits, for debugging, or when memory matters more than repeated questions about the same state. Its answers are not better.
 
 ## What it does
 
@@ -24,7 +34,8 @@ The fast path builds on that split:
 - The trunk and heads run with bf16 weights; the answer head stays fp32.
 
 **On CPU:**
-- Only the state cache and `torch.compile` are on, in fp32.
+- Only the state cache is on. The model runs in fp32; cached states are stored as bf16.
+- `torch.compile` is off: it gains 3–10% and takes tens of seconds on the first requests. `FastPath(st, compile=True)` turns it on.
 - A CPU is compute-bound, so graphs have nothing to remove.
 - The one-pass multi-adapter path is slower there, because its padding costs real arithmetic.
 
@@ -98,7 +109,7 @@ Horopter-1B, `--fast --precapture default`. Times are the client's wall time. Th
 | two adapters, 4 questions | 59 / 90 | 65 / 135 | 94 / 416 |
 | four adapters, 4 questions | 73 / 105 | 82 / 151 | 118 / 441 |
 
-**Robotics:** send the state ahead of the question (`FastPath.put_state`) to move the state pass out of the critical path.
+**Send the state ahead of the question** to move the state pass out of the critical path: `h.put_state(state)` (`horopter.local` and `horopter.connect`) or `POST /v1/state`. A question about it then takes the "warm" time.
 
 ### CPU (i5-12400, 6 threads, fp32, 0.4B)
 
@@ -127,7 +138,19 @@ Two CPU options were tried and are not recommended:
 - The router pass is compiled with dynamic shapes, so the first routed requests also pay a compile (about 2 s once).
 - Captured graphs and the state slots stay resident. On a shared-memory device (Jetson), capture only the shapes the deployment uses: list them with `FastPath.discover(requests)` and pass the list as `precapture`.
 
-**CPU memory:** each cached 2,000-token state holds about 0.46 GB of fp32 keys and values. Set `cache_size` to what the host can spare.
+**CPU memory** (0.4B, four 2,000-token states cached; resident memory of the whole process):
+
+| | process | per 2,000-token state |
+|---|---|---|
+| up to 0.0.6 | 7.5 GB (8.3 GB with compile) | 0.86 GB |
+| `kv_dtype=torch.float32` | 4.4 GB | 0.43 GB |
+| **`torch.bfloat16` (default)** | **3.6 GB** | **0.22 GB** |
+| `torch.int8` | 3.2 GB | 0.12 GB |
+
+- Without any cached state the process holds 2.3 GB: 0.5 GB of Python and torch, 1.8 GB of model.
+- Up to 0.0.6 each cached state was held twice over (the cached values were views of a larger tensor), memory of dropped states stayed with the process, and one state more than the limit was in memory while a new one was encoded.
+- A state's memory is allocated when the state is encoded and returned when it is dropped. `slots` (server: `--slots`, default 3) sets how many are kept.
+- bf16 storage costs about 3% on a cached 2,000-token request, int8 8–18%; neither is measurable at 500 tokens.
 
 ## Correctness
 

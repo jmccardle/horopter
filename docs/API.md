@@ -14,7 +14,7 @@ The machine-readable spec is [`openapi.json`](openapi.json). A running server al
 ```bash
 pip install "horopter[server]"
 python -m horopter.server --model jmccardle/horopter-0.4B --device cpu --port 8420 \
-    --router router --adapters evidence,extract,check2                                  # add --fast for the state cache
+    --router router --adapters evidence,extract,check2
 ```
 
 Without flags the server loads the trunk alone and downloads no adapters (docs/ADAPTERS.md). The examples below use the bundled worked example, the router over six family adapters, plus the general helpers.
@@ -30,6 +30,7 @@ import horopter
 h = horopter.connect("http://127.0.0.1:8420")       # or horopter.local("jmccardle/horopter-0.4B", device="cpu")
 r = h.decide(state, questions={...}, fields={...}, evidence="chosen", reference_date="2026-10-22")
 h.decide(state, fields={...}, route="clairic")       # route: horopter (default) | systemone | clairic
+h.put_state(state)                                    # optional: encode a state before its questions arrive
 h.models(); h.health()
 ```
 
@@ -45,6 +46,7 @@ Errors raise `horopter.HoropterError` with `.status` and `.detail`, whether loca
 | `POST /client/v4/accounts/{id}/ai/run/@cf/cloudflare/clairic` | the same, with Cloudflare's account path | as above |
 | `POST /v1/horopter` | our own name for the shared handler | the shared response |
 | `POST /v1/tokenize` | the state as the model reads it: rendered text, token count, limit, each token's character offsets | see [Token counts and offsets](#token-counts-and-offsets) |
+| `POST /v1/state` | encode a state before the questions about it arrive: `{"state": ...}` returns `state_id`, `state_tokens`, `cached`, `slots` | |
 | `GET /v1/models` | the model names this server answers to | |
 | `GET /healthz` | liveness, loaded adapters, version, `max_state_tokens`, `max_batch` | |
 

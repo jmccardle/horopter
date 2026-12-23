@@ -73,7 +73,7 @@ from __future__ import annotations
 import argparse
 import time
 
-from .api import DecideRequest, DecideResponse, TokenizeRequest, TokenizeResponse, WorkersAIResponse
+from .api import DecideRequest, DecideResponse, StateRequest, StateResponse, TokenizeRequest, TokenizeResponse, WorkersAIResponse
 from .service import (CLAIRIC_NAMES, CONTRACT, NO_IMAGES, Service, ServiceError, check_question,  # noqa: F401
                       normalise, render_state, typed_answer)
 
@@ -131,6 +131,14 @@ def build_app(st, prefix: str = "horopter", aliases=("mbnli-3-beta",), release_d
         except ServiceError as e:
             raise HTTPException(e.status, e.detail) from None
 
+    @app.post("/v1/state", responses={200: {"model": StateResponse}},
+              summary="Encode a state now, so that later questions about it skip that work")
+    def put_state(req: StateRequest):
+        try:
+            return svc.put_state(req)
+        except ServiceError as e:
+            raise HTTPException(e.status, e.detail) from None
+
     def workers(req: DecideRequest):
         return {"result": decide(req, clairic=True), "success": True, "errors": [], "messages": []}
 
@@ -174,13 +182,17 @@ def main() -> int:
                          "built from the question and the start of the state (state, the bundled router's layout)")
     ap.add_argument("--quant", default=None, choices=["w8", "w4g32", "w4g128"],
                     help="load quantized/model-<quant>.safetensors (Q8 / Q4 trunk) instead of model.safetensors")
-    ap.add_argument("--fast", action="store_true", help="horopter.fast: state cache + CUDA graphs + Flex + one pass for "
-                                                         "all adapters (cuda; bf16 weights); state cache only on cpu")
-    ap.add_argument("--slots", type=int, default=3, help="--fast: states kept in the cache")
+    ap.add_argument("--fast", action=argparse.BooleanOptionalAction, default=None,
+                    help="neither flag: the best path for this machine. --fast insists on the fast path (cuda: state cache, "
+                         "CUDA graphs, one pass for all adapters, bf16 weights; cpu: state cache). --no-fast: the plain path, "
+                         "with no state cache, less memory and no warm-up")
+    ap.add_argument("--slots", type=int, default=3, help="states the fast path keeps cached")
+    ap.add_argument("--kv_dtype", default="bfloat16", choices=["bfloat16", "int8", "float32"],
+                    help="how a cached state is stored on a CPU: int8 is smallest, float32 is exact")
     ap.add_argument("--max_batch", type=int, default=32, help="questions per model pass: larger requests are answered "
                                                               "in several passes over the cached state (0 = one pass)")
     ap.add_argument("--precapture", default="none", choices=["none", "default"],
-                    help="--fast on cuda: capture the default graph shapes at start-up (first requests then pay no "
+                    help="fast path on cuda: capture the default graph shapes at start-up (first requests then pay no "
                          "capture; costs start-up time and GPU memory)")
     a = ap.parse_args()
     import torch
@@ -227,16 +239,18 @@ def main() -> int:
     print(f"loaded {st.name} + adapters {sorted(st.bank)} in {time.perf_counter() - t0:.1f}s; abstain head "
           f"{st.abstain_head.name if st.abstain_head else 'placeholder'}; routing {rt.info()}", flush=True)
     fp = None
-    if a.fast:
+    if a.fast is not False:
         from . import fast
         t0 = time.perf_counter()
         pre = None
         if a.precapture == "default" and torch.device(st.device).type == "cuda":
             from .fast.multilora import default_shapes
             pre = default_shapes()
-        fp = fast.FastPath(st, slots=a.slots, precapture=pre)
-        print(f"fast path {fp.cfg} ready in {time.perf_counter() - t0:.1f}s ({fp.captured} graphs precaptured)",
-              flush=True)
+        fp = fast.attach(st, a.fast, slots=a.slots, precapture=pre,
+                         kv_dtype=getattr(torch, a.kv_dtype) if torch.device(st.device).type == "cpu" else None)
+        if fp is not None:
+            print(f"fast path {fp.cfg} ready in {time.perf_counter() - t0:.1f}s ({fp.captured} graphs precaptured)",
+                  flush=True)
     uvicorn.run(build_app(st, a.prefix, [x for x in a.alias.split(",") if x], fast=fp, routing=rt,
                           max_batch=a.max_batch), host=a.host,
                 port=a.port, log_level="warning")

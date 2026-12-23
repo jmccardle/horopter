@@ -59,9 +59,44 @@ def question_layer(lay, x, pos, ks, vs, gm, lm):
     return _out(lay, x, a, True)
 
 
+class StateKV:
+    """Every layer's K and V of one state in one buffer, [layers, 2, heads, tokens, head_dim], allocated when the state
+    is encoded. The layers' own tensors must not be kept: V is a view of the layer's whole Q/K/V output, so keeping it
+    holds Q and K too (twice the memory), and one large buffer goes back to the system when the state is evicted.
+    dtype: a float dtype, or torch.int8 (one scale per layer, K/V, head and token; decoded a layer at a time)."""
+
+    def __init__(self, n_layers, k, dtype=None):
+        _, H, S, D = k.shape
+        self.out = k.dtype
+        self.buf = torch.empty(n_layers, 2, H, S, D, dtype=dtype or k.dtype, device=k.device)
+        self.scale = torch.empty(n_layers, 2, H, S, 1, dtype=k.dtype, device=k.device) if dtype == torch.int8 else None
+
+    def put(self, i, k, v):
+        for j, x in enumerate((k[0], v[0])):
+            if self.scale is None:
+                self.buf[i, j].copy_(x)
+            else:
+                s = self.scale[i, j]
+                torch.amax(x.abs(), -1, keepdim=True, out=s)
+                s.div_(127).clamp_(min=1e-12)
+                self.buf[i, j].copy_((x / s).round_())
+
+    def __len__(self):
+        return len(self.buf)
+
+    def __getitem__(self, i):
+        kv = self.buf[i].to(self.out)             # no copy when the stored dtype is the model's
+        if self.scale is not None:
+            kv = kv.mul_(self.scale[i])
+        return kv[0][None], kv[1][None]
+
+    def __iter__(self):
+        return (self[i] for i in range(len(self)))
+
+
 class Split:
-    def __init__(self, model, cache_size=4, compile=False):
-        self.m, self.cache, self.cache_size = model, collections.OrderedDict(), cache_size
+    def __init__(self, model, cache_size=4, compile=False, kv_dtype=None):
+        self.m, self.cache, self.cache_size, self.kv_dtype = model, collections.OrderedDict(), max(1, cache_size), kv_dtype
         self.full = model.forward
         self.hits = self.misses = 0
         self.sl, self.ql = state_layer, question_layer
@@ -77,19 +112,22 @@ class Split:
             self.hits += 1
             return self.cache[key]
         self.misses += 1
+        while len(self.cache) >= self.cache_size:     # before encoding: never cache_size + 1 states
+            self.cache.popitem(last=False)
         m, w = self.m, self.m.window
         S = ids.shape[1]
         pos = torch.arange(S, device=ids.device)[None]
         band = ((pos[0, :, None] - pos[0, None, :]).abs() <= w // 2)[None, None]
         h = m.bert.embeddings(input_ids=ids)
-        kv = []
-        for lay in m.bert.layers:
+        kv = None
+        for i, lay in enumerate(m.bert.layers):
             h, k, v = self.sl(lay, h, pos, band)
-            kv.append((k, v))
+            if kv is None:
+                kv = StateKV(len(m.bert.layers), k, self.kv_dtype)
+            kv.put(i, k, v)
+            del k, v
         ent = (kv, m.bert.final_norm(h))
         self.cache[key] = ent
-        if len(self.cache) > self.cache_size:
-            self.cache.popitem(last=False)
         return ent
 
     def forward(self, b):
@@ -128,7 +166,7 @@ class Split:
         return self.m._heads(qpool, state, qt, qm)
 
 
-def install(st, cache_size=4, compile=False):
-    sp = Split(st.model, cache_size, compile)
+def install(st, cache_size=4, compile=False, kv_dtype=None):
+    sp = Split(st.model, cache_size, compile, kv_dtype)
     st.model.forward = sp.forward
     return sp

@@ -125,6 +125,10 @@ class TokenizeRequest(_Closed):
     state: Union[str, dict, list] = Field("", description="Text, or JSON (rendered with sorted keys), as in a request.")
 
 
+class StateRequest(TokenizeRequest):
+    allow_truncation: bool = Field(False, description="Read the first window of a state that is too long (else a 413).")
+
+
 # ------------------------------------------------------------------------------------------------- response (docs)
 class Usage(_Open):
     input_tokens: int
@@ -170,6 +174,13 @@ class TokenizeResponse(_Open):
     read_chars: int = Field(..., description="Characters of state_text inside the window (all of it if not truncated).")
     offsets: list[list[int]] = Field(..., description="[start, end) character offsets of each token in state_text.")
     state_id: str = Field(..., description="The id decide() reports for this state (sha256 of state_text).")
+
+
+class StateResponse(_Open):
+    state_id: str = Field(..., description="The id decide() reports for this state.")
+    state_tokens: int = Field(..., description="Tokens in the whole rendered state.")
+    cached: bool = Field(..., description="The state is in the cache. false: this server runs without one (--no-fast).")
+    slots: int = Field(..., description="States the cache holds; the least recently used one is dropped first.")
 
 
 class WorkersAIResponse(_Open):

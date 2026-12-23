@@ -35,7 +35,9 @@ class FlatBank:
             size[t.dtype] += t.numel()
         dev = cur[self.keys[0]].device
         self.active = {dt: torch.empty(size[dt], dtype=dt, device=dev) for dt in self.dtypes}
-        self.flat = {name: self.pack(sd) for name, sd in st.bank.items()}
+        self.flat = {}
+        for name, sd in st.bank.items():
+            self.add(name, sd)
         for k in self.keys:                       # live parameters become views of the active buffer
             dt, o, n, shape = self.layout[k]
             mod, attr = live[k]
@@ -43,6 +45,14 @@ class FlatBank:
             v.copy_(cur[k])
             setattr(mod, attr, torch.nn.Parameter(v, requires_grad=False))
         st.load_adapter = self.load
+
+    def add(self, name, sd):
+        """Pack an adapter; the bank's own tensors become views of the packed copy, so it is held once."""
+        f = self.flat[name] = self.pack(sd)
+        for k in self.keys:
+            dt, o, n, shape = self.layout[k]
+            sd[k] = f[dt][o:o + n].view(shape)
+        return f
 
     def pack(self, sd):
         out = {dt: torch.empty_like(a) for dt, a in self.active.items()}
@@ -55,13 +65,13 @@ class FlatBank:
     def load(self, sd, name="?"):
         src = self.flat.get(name)
         if src is None:                           # an adapter added after install
-            src = self.flat[name] = self.pack(sd)
+            src = self.add(name, sd)
         for dt in self.dtypes:
             self.active[dt].copy_(src[dt])
         self.st.loaded = name
 
 
-def install(st, compile=False, cache_size=4, graphs=False, slots=3, flex=False):
+def install(st, compile=False, cache_size=4, graphs=False, slots=3, flex=False, kv_dtype=None):
     if compile:
         import torch._dynamo.config as dc
         for k in ("recompile_limit", "cache_size_limit"):   # the split layer functions are called with 28 layers
@@ -71,5 +81,5 @@ def install(st, compile=False, cache_size=4, graphs=False, slots=3, flex=False):
     if graphs:
         from . import graphq
         return graphq.install(st, slots=slots, compile=compile, flex=flex), fb   # flex: block-sparse state-pass attention
-    sp = stateq.install(st, cache_size=cache_size, compile=compile)
+    sp = stateq.install(st, cache_size=cache_size, compile=compile, kv_dtype=kv_dtype)
     return sp, fb

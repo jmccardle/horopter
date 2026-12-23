@@ -104,7 +104,7 @@ def test_fast_cpu():
     torch.manual_seed(0)
     ref_st = runtime.load(MODEL, device="cpu")
     st = runtime.load(MODEL, device="cpu")
-    fp = fast.FastPath(st, compile=False, cache_size=2)
+    fp = fast.FastPath(st, slots=2, kv_dtype=torch.float32)          # exact storage
     ref, got = endpoint(ref_st), endpoint(st, fp)
     reqs = requests(st.tok, models_of(st))
     worst = 0.0

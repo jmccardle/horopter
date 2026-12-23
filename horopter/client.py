@@ -87,6 +87,13 @@ class Client:
         body = {"state": state, **({"model": model or self.model} if (model or self.model) else {})}
         return self._call("POST", "/v1/tokenize", body)
 
+    def put_state(self, state, model=None, allow_truncation=False):
+        """Encode a state now, before there are questions: decide() on the same state then takes only the question time.
+        -> state_id, state_tokens, cached, slots"""
+        body = {"state": state, "allow_truncation": allow_truncation,
+                **({"model": model or self.model} if (model or self.model) else {})}
+        return self._call("POST", "/v1/state", body)
+
     def models(self):
         return self._call("GET", "/v1/models")["models"]
 
@@ -134,6 +141,14 @@ class Local:
         except ServiceError as e:
             raise HoropterError(e.status, e.detail) from None
 
+    def put_state(self, state, model=None, allow_truncation=False):
+        from .service import ServiceError
+        try:
+            return self.service.put_state({"state": state, "allow_truncation": allow_truncation,
+                                           **({"model": model or self.model} if (model or self.model) else {})})
+        except ServiceError as e:
+            raise HoropterError(e.status, e.detail) from None
+
     def models(self):
         return self.service.models()["models"]
 
@@ -141,7 +156,8 @@ class Local:
         return self.service.health()
 
     def close(self):
-        pass
+        if self.service.fast is not None:
+            self.service.fast.close()
 
     def __enter__(self):
         return self

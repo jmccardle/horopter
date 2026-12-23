@@ -3,7 +3,7 @@
  "info": {
   "title": "Horopter",
   "description": "Typed decisions (Jev System One questions) and typed extraction (Clairic fields) over one cached state, with relation, abstention and evidence spans.",
-  "version": "0.0.5"
+  "version": "0.0.6"
  },
  "paths": {
   "/healthz": {
@@ -173,6 +173,44 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/TokenizeResponse"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "Validation Error",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/v1/state": {
+   "post": {
+    "summary": "Encode a state now, so that later questions about it skip that work",
+    "operationId": "put_state_v1_state_post",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/StateRequest"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "description": "Successful Response",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/StateResponse"
         }
        }
       }
@@ -1166,6 +1204,82 @@
     ],
     "title": "ScoreQuestion"
    },
+   "StateRequest": {
+    "properties": {
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Model",
+      "description": "A served model name (all share one tokenizer); checked if given."
+     },
+     "state": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "items": {},
+        "type": "array"
+       }
+      ],
+      "title": "State",
+      "description": "Text, or JSON (rendered with sorted keys), as in a request.",
+      "default": ""
+     },
+     "allow_truncation": {
+      "type": "boolean",
+      "title": "Allow Truncation",
+      "description": "Read the first window of a state that is too long (else a 413).",
+      "default": false
+     }
+    },
+    "additionalProperties": false,
+    "type": "object",
+    "title": "StateRequest"
+   },
+   "StateResponse": {
+    "properties": {
+     "state_id": {
+      "type": "string",
+      "title": "State Id",
+      "description": "The id decide() reports for this state."
+     },
+     "state_tokens": {
+      "type": "integer",
+      "title": "State Tokens",
+      "description": "Tokens in the whole rendered state."
+     },
+     "cached": {
+      "type": "boolean",
+      "title": "Cached",
+      "description": "The state is in the cache. false: this server runs without one (--no-fast)."
+     },
+     "slots": {
+      "type": "integer",
+      "title": "Slots",
+      "description": "States the cache holds; the least recently used one is dropped first."
+     }
+    },
+    "additionalProperties": true,
+    "type": "object",
+    "required": [
+     "state_id",
+     "state_tokens",
+     "cached",
+     "slots"
+    ],
+    "title": "StateResponse"
+   },
    "TokenizeRequest": {
     "properties": {
      "model": {
@@ -1346,13 +1460,6 @@
      "type": {
       "type": "string",
       "title": "Error Type"
-     },
-     "input": {
-      "title": "Input"
-     },
-     "ctx": {
-      "type": "object",
-      "title": "Context"
      }
     },
     "type": "object",

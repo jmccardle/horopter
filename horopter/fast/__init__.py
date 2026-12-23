@@ -19,8 +19,8 @@ What it does (docs/FAST_PATH.md has the measurements):
     multi-adapter  every adapter of a request in ONE question pass (segmented LoRA), heads and answer maths in
                    the same graph, one device-to-host copy.                                 (multilora, vheads)
 On CUDA the trunk runs with bf16 weights (the answer head stays fp32), as the fast path was measured; on CPU it stays
-fp32 and only the state cache (+ torch.compile) is used, because a CPU is compute-bound: graphs remove nothing and
-the multi-adapter pass's padding costs real time there.
+fp32 and only the state cache is used, because a CPU is compute-bound: graphs remove nothing, the multi-adapter pass's
+padding costs real time, and torch.compile gains 3-10% for tens of seconds of compiling (compile=True turns it on).
 
 CUDA graphs are captured and replayed on one worker thread that this object owns; call every model operation through
 `call` (the server does). A graph is captured the first time a shape is seen (padded state length, question tokens,
@@ -36,7 +36,7 @@ import torch
 
 from ..runtime import answer_routed
 
-__all__ = ["FastPath", "to_bf16"]
+__all__ = ["FastPath", "attach", "to_bf16"]
 
 
 @torch.no_grad()
@@ -52,14 +52,59 @@ def to_bf16(st):
     st.base_state = st.bank["base"]
 
 
+def _can_compile():
+    try:
+        torch._dynamo.eval_frame.check_if_dynamo_supported()
+        return True
+    except (RuntimeError, AttributeError):
+        return False
+
+
+def _has_flex():
+    try:
+        from torch.nn.attention import flex_attention   # noqa: F401  torch >= 2.5
+        return True
+    except ImportError:
+        return False
+
+
+def attach(st, fast=None, **kw):
+    """fast None: the fast path if this machine can run it, else the plain path with a warning. True: the fast path, or
+    an error. False: the plain path. -> FastPath or None"""
+    if fast is False:
+        return None
+    if fast is None:
+        try:                                        # before FastPath changes anything in st
+            from . import bank, stateq              # noqa: F401
+            if torch.device(st.device).type == "cuda":
+                from . import graphq, multilora     # noqa: F401
+        except ImportError as e:
+            import warnings
+            warnings.warn(f"horopter: the fast path does not run here ({e}); using the plain path", stacklevel=2)
+            return None
+    return FastPath(st, **kw)
+
+
 class FastPath:
-    def __init__(self, st, graphs=None, compile=True, flex=None, multilora=None, bf16=None, slots=3, cache_size=4,
-                 precapture=None):
+    def __init__(self, st, graphs=None, compile=None, flex=None, multilora=None, bf16=None, slots=3, cache_size=None,
+                 precapture=None, kv_dtype=None):
+        """None = the best choice for the device. slots: states kept in the cache (cache_size: an older name for it on
+        the CPU). kv_dtype: how the CPU cache stores a state: torch.bfloat16 (default; half the memory of the
+        model's float32), torch.int8 (a quarter, somewhat slower on long states) or torch.float32 (exact)."""
         cuda = torch.device(st.device).type == "cuda"
         self.st = st
-        self.cfg = dict(graphs=cuda if graphs is None else graphs, compile=compile, flex=cuda if flex is None else flex,
+        if cache_size is not None and not cuda:
+            slots = cache_size
+        compile = cuda and _can_compile() if compile is None else compile
+        flex = cuda and compile and graphs is not False and _has_flex() if flex is None else flex
+        self.cfg = dict(graphs=cuda if graphs is None else graphs, compile=compile, flex=flex,
                         multilora=cuda if multilora is None else multilora, bf16=cuda if bf16 is None else bf16,
-                        slots=slots, cache_size=cache_size)
+                        slots=slots)
+        if kv_dtype is None and not cuda:
+            kv_dtype = torch.bfloat16
+        if not self.cfg["graphs"]:
+            self.cfg["kv_dtype"] = str(kv_dtype or "model").removeprefix("torch.")
+        self.kv_dtype = kv_dtype
         if self.cfg["graphs"] and not cuda:
             raise ValueError("CUDA graphs need a CUDA device")
         if self.cfg["flex"] and not self.cfg["graphs"]:
@@ -81,7 +126,7 @@ class FastPath:
             for lay in st.model.bert.layers:        # the full forward (router batches with several states)
                 lay.compile(dynamic=True)
         self.split, self.fb = bank.install(st, compile=c["compile"], graphs=c["graphs"], slots=c["slots"],
-                                           cache_size=c["cache_size"], flex=c["flex"])
+                                           cache_size=c["slots"], flex=c["flex"], kv_dtype=self.kv_dtype)
         if c["multilora"]:
             from . import multilora
             self.ms = multilora.MultiSplit(st, self.split if c["graphs"] else None)

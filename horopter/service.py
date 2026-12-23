@@ -9,7 +9,7 @@ import json
 import threading
 import time
 
-from .api import DecideRequest, TokenizeRequest
+from .api import DecideRequest, StateRequest, TokenizeRequest
 
 CONTRACT = "3.1.0+contract2"
 CLAIRIC_NAMES = ("clairic", "@cf/cloudflare/clairic")
@@ -148,6 +148,20 @@ class Service:
         return {"state_text": state, "state_tokens": len(offs), "limit": limit, "truncated": len(offs) > limit,
                 "read_chars": offs[limit - 1][1] if len(offs) > limit else len(state), "offsets": offs,
                 "state_id": "sha256:" + hashlib.sha256(state.encode()).hexdigest()}
+
+    def put_state(self, req):
+        """Encode a state into the cache ahead of the questions about it."""
+        req = _valid(StateRequest, req)
+        info = self.tokenize({k: v for k, v in req.model_dump().items() if k != "allow_truncation" and v is not None})
+        if info["truncated"] and not req.allow_truncation:
+            raise ServiceError(413, f"state is {info['state_tokens']} tokens; this model reads {info['limit']}. Shorten it "
+                                     f"or send allow_truncation=true")
+        fast = self.fast
+        if fast is not None:
+            with self.lock:
+                fast.call(lambda: fast.put_state(info["state_text"]))
+        return {"state_id": info["state_id"], "state_tokens": info["state_tokens"], "cached": fast is not None,
+                "slots": fast.cfg["slots"] if fast is not None else 0}
 
     def models(self):
         out, meta, rt = [], self.st.meta, self.routing
