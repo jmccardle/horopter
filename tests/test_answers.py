@@ -59,7 +59,8 @@ def test_answers():
     noul, choice, score, city = d
     assert len(d) == 4 and d[0] is noul is d["q0"] and d["city"] is city and d[-1] is city and d.raw is RAW
     assert (noul.noul, noul.support, noul.relevance, noul.p_wrong) == (0.73, 0.91, 0.99, 0.28)
-    assert repr(noul.evidence) == '[<Evidence "Paris" [25:30], supports "true">]'
+    assert list(noul.relation) == [True, False] and noul.relation[True].support == noul.support
+    assert repr(noul.evidence) == '[<Evidence "Paris" [25:30], supports True>]'
     assert choice.choice == "History class" and choice.probabilities["Math class"] == 0.03
     assert choice.relation == {} and choice.p_wrong is None                     # an answer without our extension
     assert score.level == "elementary" and score.score == 0.26 and score.relation["primary"].support == 0.91

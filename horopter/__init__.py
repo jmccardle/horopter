@@ -7,11 +7,11 @@ evidence spans and abstention per question).
     pip install "horopter[torch]"     run the model in this process (horopter.local, horopter.load)
     pip install "horopter[server]"    + the HTTP server (python -m horopter.server)
 """
-from .answers import (Choice, ChoiceAnswer, Decisions, Evidence, FieldAnswer, Noul, NoulAnswer,  # noqa: F401
-                      Score, ScoreAnswer)
+from .answers import (Answer, Choice, ChoiceAnswer, Decisions, Evidence, FieldAnswer, Noul,  # noqa: F401
+                      NoulAnswer, Relation, Score, ScoreAnswer)
 from .client import Client, HoropterError, Local  # noqa: F401
 
-__version__ = "0.0.8.dev1"
+__version__ = "0.0.8.dev2"
 
 _TORCH = ("abstain", "evidence", "families", "fields", "losses", "model", "packing", "runtime", "quant", "fast",
           "service", "server", "api", "routing")

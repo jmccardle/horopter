@@ -46,10 +46,10 @@ h.models(); h.health()
 | `NoulAnswer` | `noul` (the probability of yes), `support`, `refute`, `undetermined` |
 | `ChoiceAnswer` | `choice`, `confidence`, `probabilities` by label |
 | `ScoreAnswer` | `score` (the expected level, 0 = the first), `level` (the most probable label), `confidence`, `probabilities` by label |
-| all three | `question`, `relation` by option, `relevance`, `p_wrong` (the probability that the answer is wrong), `evidence`, `raw` |
+| all three | `question`, `relation` by option (`True` / `False` for a `Noul`), `relevance`, `p_wrong` (the probability that the answer is wrong), `evidence`, `raw` |
 | `FieldAnswer` | `name`, `value`, `p_null`, `confidence`, `raw` |
 
-A `NoulAnswer` prints `noul` as `yes:`, the probability to decide on, and then how the state bears on "yes". Those are separate outputs, and the two can differ.
+A `NoulAnswer` prints `noul` as `yes:`, the probability to decide on, and then how the state bears on "yes". The two can differ: `noul` compares the support for "yes" with the support for "no", so it is lower than `support` when both have some, and higher when neither has much. `help(horopter.NoulAnswer)` and the other classes explain every value.
 
 **JSON questions get JSON back**: `questions={"refund": {"type": "noul", ...}}`, or `fields` alone, returns the dicts shown below. `d.raw` is the same body, with usage and timings.
 

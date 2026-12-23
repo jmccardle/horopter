@@ -112,18 +112,35 @@ def wire_questions(questions, fields=None):
 
 # ------------------------------------------------------------------------------------------------- answers
 class Evidence:
-    """Words of the state that support or refute one option: text, start, end, role, option, weight."""
+    """Words of the state that the model's evidence head marks for one option. Only filled in when asked for:
+    decide(..., evidence="chosen") (the winning option) or "all".
+
+    text, start, end   the words, and their character offsets in the state
+    role               "support" or "refute": the channel that fired. One option can have both.
+    option             the option it is about: a label, or True / False for a Noul
+    weight             the highest token score in the span, 0 to 1. Spans start at 0.5 unless a threshold is given.
+    """
 
     def __init__(self, span, option):
         self.text, self.start, self.end = span["text"], span["start"], span["end"]
         self.role, self.weight, self.option = span["role"], span["weight"], option
 
     def __repr__(self):
-        return f"<Evidence {_quote(self.text)} [{self.start}:{self.end}], {self.role}s {_quote(self.option)}>"
+        option = _quote(self.option) if isinstance(self.option, str) else self.option
+        return f"<Evidence {_quote(self.text)} [{self.start}:{self.end}], {self.role}s {option}>"
 
 
 class Relation:
-    """How the state bears on one option: support, refute, undetermined (they add up to 1)."""
+    """How the state bears on one option, read as a claim ("the answer is yes", "the answer is History class").
+
+    support        the state says the claim is true
+    refute         the state says it is false
+    undetermined   the state does not settle it
+
+    Source: the model's relation head, once per option; the three are probabilities and add up to 1. Options are judged
+    independently, so support does not add up to 1 across options: all of them can be refuted, or several supported.
+    The answer's probabilities come from comparing the options' support (see Answer).
+    """
 
     def __init__(self, r):
         self.support, self.refute, self.undetermined = r["support"], r["refute"], r["undetermined"]
@@ -136,9 +153,26 @@ class Relation:
 
 
 class Answer:
-    """question: its text. relation: {option: Relation}. relevance: does the state bear on the question at all.
-    p_wrong: the probability that this answer is wrong. evidence: [Evidence]. raw: the JSON answer.
-    relation, relevance and p_wrong are empty or None from a server or model name without them (-strict)."""
+    """What NoulAnswer, ChoiceAnswer and ScoreAnswer have in common.
+
+    question    the question's text
+    relation    {option: Relation}: how the state bears on each option. Options are labels, or True / False for a Noul.
+    relevance   the probability that the state bears on the question at all. Low means the question is about something
+                the state does not discuss, whatever the answer says. Source: the relation head, on the question alone.
+    p_wrong     the estimated probability that this answer is wrong; use it as a threshold for asking someone else.
+                Source: the larger of 1 - relevance and a calibrated logistic regression over the probabilities,
+                relation, relevance and evidence scores. It is an estimate from held-out questions: check the threshold
+                on your own data.
+    evidence    [Evidence], empty unless decide() was called with evidence="chosen" or "all"
+    raw         this answer as JSON
+
+    The answer's probabilities are the options' support values scaled to add up to 1 (after raising each to a fitted
+    power near 1). They compare the options with each other, so a clear winner can still have low support: then it is
+    the best of options that the state does not back. relation shows that; the probabilities do not.
+
+    relation and evidence are empty, and relevance and p_wrong None, if the server or model name does not send them
+    ("-strict" names).
+    """
 
     def __init__(self, question, raw, labels):
         ext = raw.get("horopter") or raw.get("mbnli") or {}
@@ -154,20 +188,33 @@ class Answer:
 
 
 class NoulAnswer(Answer):
-    """noul: the probability of yes. support / refute / undetermined: how the state bears on "yes"."""
+    """The answer to a yes/no question; see Answer for relation, relevance, p_wrong and evidence.
+
+    noul           the probability of yes, 0 to 1, printed as "yes". Decide on this one. It compares the support for
+                   "yes" (relation[True]) with the support for "no" (relation[False]): lower than support when both have
+                   some, higher when neither has much.
+    support, refute, undetermined
+                   how the state bears on "yes": the values of relation[True]. None on "-strict" model names.
+    """
 
     def __init__(self, question, raw):
-        super().__init__(question, raw, {"true": "true", "false": "false"})
+        super().__init__(question, raw, {"true": True, "false": False})
         self.noul = raw["noul"]
-        r = self.relation.get("true")
+        r = self.relation.get(True)
         self.support, self.refute, self.undetermined = (r.support, r.refute, r.undetermined) if r else (None,) * 3
 
     def _text(self):
-        return f"yes: {self.noul:.2f}" + (f", {self.relation['true']._text()}" if self.relation else "")
+        return f"yes: {self.noul:.2f}" + (f", {self.relation[True]._text()}" if self.relation else "")
 
 
 class ChoiceAnswer(Answer):
-    """choice: the chosen label. confidence: 0 (no better than chance) to 1. probabilities: {label: probability}."""
+    """The answer to a Choice; see Answer for relation, relevance, p_wrong and evidence.
+
+    choice          the most probable label
+    probabilities   {label: probability}, adding up to 1
+    confidence      the winner's probability rescaled so that 0 is chance (1/n for n options) and 1 is certain. Not
+                    the probability of being right: that is 1 - p_wrong.
+    """
 
     def __init__(self, question, raw):
         super().__init__(question, raw, {k: k for k in raw["probabilities"]})
@@ -178,7 +225,14 @@ class ChoiceAnswer(Answer):
 
 
 class ScoreAnswer(Answer):
-    """score: the expected level, 0 = the first. level: the most probable label. probabilities: {label: probability}."""
+    """The answer to a Score; see Answer for relation, relevance, p_wrong and evidence.
+
+    probabilities   {label: probability} in the order of the levels, adding up to 1
+    level           the most probable label
+    score           the expected level as a number: 0 is the first level, 1 the second, and values in between mean the
+                    probability is spread over several levels
+    confidence      the probability of the level nearest to score
+    """
 
     def __init__(self, question, raw, labels):
         names = {str(i): name for i, name in enumerate(labels)}
@@ -192,7 +246,14 @@ class ScoreAnswer(Answer):
 
 
 class FieldAnswer:
-    """name, value (None if the state does not give it), p_null, confidence, raw: the JSON answer."""
+    """One extracted field.
+
+    name         the field's name
+    value        the extracted value, or None if the state does not seem to give one
+    p_null       the probability that the state does not give it; value is None above null_threshold (default 0.5)
+    confidence   (1 - p_null) times the evidence score of the value; p_null when value is None. Not calibrated.
+    raw          this answer as JSON, with the span(s) the value was read from
+    """
 
     def __init__(self, name, raw):
         self.name, self.raw = name, raw

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Package smoke test: runs without model weights (CI), unlike test_parity / test_fast."""
+import re
+
 import pytest
 
 import horopter
@@ -9,7 +11,7 @@ from horopter import server  # noqa: E402
 
 
 def test_version():
-    assert isinstance(horopter.__version__, str) and horopter.__version__.count(".") == 2
+    assert re.fullmatch(r"\d+\.\d+\.\d+(\.dev\d+)?", horopter.__version__)
 
 
 def test_question_checks():
