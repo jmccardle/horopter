@@ -163,7 +163,7 @@ class NoulAnswer(Answer):
         self.support, self.refute, self.undetermined = (r.support, r.refute, r.undetermined) if r else (None,) * 3
 
     def _text(self):
-        return self.relation["true"]._text() if self.relation else f"noul: {self.noul:.2f}"
+        return f"yes: {self.noul:.2f}" + (f", {self.relation['true']._text()}" if self.relation else "")
 
 
 class ChoiceAnswer(Answer):

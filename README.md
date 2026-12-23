@@ -72,7 +72,7 @@ decisions = h.decide("The capital of France is Paris", questions=[
     Score("What grade level is this?", ["elementary", "primary", "secondary"])])
 decisions
 # [
-# <NoulAnswer "is the given answer correct?", support: 0.95, refute: 0.04, undetermined: 0.01>
+# <NoulAnswer "is the given answer correct?", yes: 0.82, support: 0.95, refute: 0.04, undetermined: 0.01>
 # <ChoiceAnswer "what subject teaches this?", "History class", confidence: 0.87>
 # <ScoreAnswer "What grade level is this?", "elementary": 0.22, "primary": 0.42, "secondary": 0.36>
 # ]

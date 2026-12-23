@@ -51,7 +51,7 @@ def test_bad_questions():
 def test_answers():
     d = Decisions(RAW, wire_questions(QS)[1], {"city": {}})
     assert repr(d) == """[
-<NoulAnswer "is it correct?", support: 0.91, refute: 0.06, undetermined: 0.03>
+<NoulAnswer "is it correct?", yes: 0.73, support: 0.91, refute: 0.06, undetermined: 0.03>
 <ChoiceAnswer "which class?", "History class", confidence: 0.94>
 <ScoreAnswer "what level?", "elementary": 0.75, "primary": 0.24, "secondary": 0.01>
 <FieldAnswer "city", "Paris", confidence: 0.66>
@@ -68,7 +68,7 @@ def test_answers():
 
 def test_repr_edges():
     strict = Decisions({"answers": {"q0": {"type": "noul", "noul": 0.4}}}, {"q0": Noul('say "hi"\n' + "x" * 200)})
-    assert repr(strict[0]).startswith(r'<NoulAnswer "say \"hi\"\n') and repr(strict[0]).endswith('…", noul: 0.40>')
+    assert repr(strict[0]).startswith(r'<NoulAnswer "say \"hi\"\n') and repr(strict[0]).endswith('…", yes: 0.40>')
     assert repr(QS[1]) == "Choice('which class?', ['History class', 'Math class'])" and repr(QS[0]) == "Noul('is it correct?')"
     assert repr(horopter.connect("http://x:1")) == '<horopter.client.Client "http://x:1">'
 

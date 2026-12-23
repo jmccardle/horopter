@@ -49,7 +49,7 @@ h.models(); h.health()
 | all three | `question`, `relation` by option, `relevance`, `p_wrong` (the probability that the answer is wrong), `evidence`, `raw` |
 | `FieldAnswer` | `name`, `value`, `p_null`, `confidence`, `raw` |
 
-A `NoulAnswer` prints how the state bears on "yes". That is a separate output from `noul`, the probability to decide on, and the two can differ.
+A `NoulAnswer` prints `noul` as `yes:`, the probability to decide on, and then how the state bears on "yes". Those are separate outputs, and the two can differ.
 
 **JSON questions get JSON back**: `questions={"refund": {"type": "noul", ...}}`, or `fields` alone, returns the dicts shown below. `d.raw` is the same body, with usage and timings.
 
