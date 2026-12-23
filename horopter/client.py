@@ -3,17 +3,20 @@
 when it is installed (pip install "horopter[client]": connection pooling).
 
     import horopter
+    from horopter import Noul
     h = horopter.connect("http://127.0.0.1:8420")         # or horopter.local("jmccardle/horopter-0.4B")
-    r = h.decide("Refunds within 30 days. The lamp was bought 12 days ago.",
-                 questions={"refund": {"type": "noul", "instructions": "Is a refund allowed?"}},
+    r = h.decide("Refunds within 30 days. The lamp was bought 12 days ago.", [Noul("Is a refund allowed?")],
                  fields={"days": {"type": "duration", "unit": "days"}}, evidence="chosen")
-    r["answers"]["refund"]["noul"], r["answers"]["days"]["value"]
+    r[0].noul, r["days"].value
 
-The response is the server's JSON body as a dict (docs/API.md). Errors raise horopter.HoropterError(status, detail).
+Question objects (horopter.answers) get answer objects back. JSON questions ({"refund": {"type": "noul", ...}}) get the
+server's JSON body as a dict (docs/API.md). Errors raise horopter.HoropterError(status, detail).
 """
 import json
 import urllib.error
 import urllib.request
+
+from .answers import Decisions, wire_questions
 
 ROUTES = {"horopter": "/v1/horopter", "systemone": "/v1/systemone", "clairic": "/v1/clairic"}
 
@@ -52,6 +55,9 @@ class Client:
         except ImportError:
             self._http = None
 
+    def __repr__(self):
+        return f'<horopter.client.Client "{self.url}">'
+
     def _call(self, method, path, body=None):
         if self._http is not None:
             r = self._http.request(method, self.url + path, json=body)
@@ -73,10 +79,14 @@ class Client:
         return out
 
     def decide(self, state, questions=None, fields=None, model=None, evidence=None, route="horopter", **extra):
-        """Questions (Jev types) and/or fields (Clairic types) about one state -> response dict.
+        """Questions and/or fields (Clairic types) about one state.
+        questions: a list of Noul / Choice / Score, or {id: one of them} -> Decisions; or JSON questions (Jev types), or
+        fields alone -> the response dict.
         evidence: None | "chosen" | "all" | {"mode": ..., "threshold": ...}. route: horopter | systemone | clairic."""
+        questions, objs = wire_questions(questions, fields)
         body = build_request(state, questions, fields, model or self.model, evidence, **extra)
-        return self._call("POST", ROUTES[route], body)
+        out = self._call("POST", ROUTES[route], body)
+        return out if objs is None else Decisions(out, objs, fields)
 
     def request(self, body, route="horopter"):
         """Send a request body as is (any format the server accepts)."""
@@ -114,17 +124,23 @@ class Client:
 class Local:
     """The same interface over a model in this process (horopter.local). Needs the torch backend."""
 
-    def __init__(self, service, model=None):
-        self.service, self.model = service, model
+    def __init__(self, service, model=None, name=None):
+        self.service, self.model, self.name = service, model, name or service.st.name
+
+    def __repr__(self):
+        return f'<horopter.client.Local "{self.name}">'
 
     def decide(self, state, questions=None, fields=None, model=None, evidence=None, route="horopter", **extra):
+        """As Client.decide."""
         from .service import ServiceError
+        questions, objs = wire_questions(questions, fields)
         body = build_request(state, questions, fields, model or self.model, evidence, **extra)
         try:
             out = self.service.decide(body, clairic=route == "clairic")
         except ServiceError as e:
             raise HoropterError(e.status, e.detail) from None
-        return json.loads(json.dumps(out))       # plain JSON types, exactly what the server would send
+        out = json.loads(json.dumps(out))        # plain JSON types, exactly what the server would send
+        return out if objs is None else Decisions(out, objs, fields)
 
     def request(self, body, route="horopter"):
         from .service import ServiceError

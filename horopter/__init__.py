@@ -7,6 +7,8 @@ evidence spans and abstention per question).
     pip install "horopter[torch]"     run the model in this process (horopter.local, horopter.load)
     pip install "horopter[server]"    + the HTTP server (python -m horopter.server)
 """
+from .answers import (Choice, ChoiceAnswer, Decisions, Evidence, FieldAnswer, Noul, NoulAnswer,  # noqa: F401
+                      Score, ScoreAnswer)
 from .client import Client, HoropterError, Local  # noqa: F401
 
 __version__ = "0.0.7"
@@ -45,7 +47,7 @@ def local(path_or_hub_id="jmccardle/horopter-0.4B", device=None, fast=None, mode
     from . import fast as _fast
     fp = _fast.attach(st, fast, slots=slots, kv_dtype=kv_dtype)
     from .service import Service
-    return Local(Service(st, fast=fp, routing=rt, max_batch=max_batch), model=model)
+    return Local(Service(st, fast=fp, routing=rt, max_batch=max_batch), model=model, name=str(path_or_hub_id))
 
 
 def load(*args, **kw):

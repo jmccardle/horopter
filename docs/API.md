@@ -23,16 +23,35 @@ The first start downloads the model, about 0.8 GB, plus the adapters named (40 M
 
 ## From Python
 
-`pip install horopter` is enough to call a server; `horopter.local(...)` (with `[torch]`) runs the same requests in your own process and returns the same dicts.
+`pip install horopter` is enough to call a server; `horopter.local(...)` (with `[torch]`) runs the same requests in your own process and returns the same answers.
 
 ```python
 import horopter
+from horopter import Noul, Choice, Score
 h = horopter.connect("http://127.0.0.1:8420")       # or horopter.local("jmccardle/horopter-0.4B", device="cpu")
-r = h.decide(state, questions={...}, fields={...}, evidence="chosen", reference_date="2026-10-22")
+d = h.decide(state, questions=[
+    Noul("Is a refund allowed?"),                                    # optional: {"true": what yes means, "false": ...}
+    Choice("Which team handles this?", ["billing", "shipping"]),     # or {label: description}
+    Score("How urgent is it?", {"low": "can wait a week", "high": "today"}),       # lowest first; or a list of labels
+], fields={...}, evidence="chosen", reference_date="2026-10-22")
 h.decide(state, fields={...}, route="clairic")       # route: horopter (default) | systemone | clairic
 h.put_state(state)                                    # optional: encode a state before its questions arrive
 h.models(); h.health()
 ```
+
+**Question objects get answer objects back.** `decide` returns a `Decisions`: iterate over it, or index it by position. Questions can also be a dict, `{"refund": Noul(...)}`, and then `d["refund"]` works; fields are always reachable by name.
+
+| object | attributes |
+|---|---|
+| `NoulAnswer` | `noul` (the probability of yes), `support`, `refute`, `undetermined` |
+| `ChoiceAnswer` | `choice`, `confidence`, `probabilities` by label |
+| `ScoreAnswer` | `score` (the expected level, 0 = the first), `level` (the most probable label), `confidence`, `probabilities` by label |
+| all three | `question`, `relation` by option, `relevance`, `p_wrong` (the probability that the answer is wrong), `evidence`, `raw` |
+| `FieldAnswer` | `name`, `value`, `p_null`, `confidence`, `raw` |
+
+A `NoulAnswer` prints how the state bears on "yes". That is a separate output from `noul`, the probability to decide on, and the two can differ.
+
+**JSON questions get JSON back**: `questions={"refund": {"type": "noul", ...}}`, or `fields` alone, returns the dicts shown below. `d.raw` is the same body, with usage and timings.
 
 Errors raise `horopter.HoropterError` with `.status` and `.detail`, whether local or remote.
 

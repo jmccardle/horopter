@@ -63,14 +63,23 @@ The same code runs against a server or a model in your own process, and gets the
 
 ```python
 import horopter
+from horopter import Noul, Choice, Score
 h = horopter.connect("http://127.0.0.1:8420")     # a running server; or:
 h = horopter.local("jmccardle/horopter-0.4B")      # the model in this process (first use downloads ~0.8 GB)
-r = h.decide("Refunds within 30 days. The lamp was bought 12 days ago.",
-             questions={"refund": {"type": "noul", "instructions": "Is a refund allowed?"}},
-             fields={"days": {"type": "duration", "unit": "days", "instructions": "How long ago it was bought"}},
-             evidence="chosen")
-r["answers"]["refund"]["noul"], r["answers"]["days"]["value"]
+decisions = h.decide("The capital of France is Paris", questions=[
+    Noul("is the given answer correct?"),
+    Choice("what subject teaches this?", ["History class", "Science class", "Math class"]),
+    Score("What grade level is this?", ["elementary", "primary", "secondary"])])
+decisions
+# [
+# <NoulAnswer "is the given answer correct?", support: 0.95, refute: 0.04, undetermined: 0.01>
+# <ChoiceAnswer "what subject teaches this?", "History class", confidence: 0.87>
+# <ScoreAnswer "What grade level is this?", "elementary": 0.22, "primary": 0.42, "secondary": 0.36>
+# ]
+decisions[0].noul, decisions[1].choice, decisions[2].probabilities     # and .p_wrong, .relation, .evidence on each
 ```
+
+When a label needs explaining, pass `{label: description}` in place of the list. JSON questions work too and return the JSON body as a dict: [docs/API.md](docs/API.md#from-python).
 
 Server: `python -m horopter.server --model jmccardle/horopter-0.4B --port 8420` (add `--device cpu` on a machine without a GPU). That serves the trunk alone. Add adapters by name, `--adapters evidence,extract`, or route between your own (`--router`); only the adapters named are downloaded. The bundled router and its six family adapters (`--router router`) are a worked example. Train adapters and a router for your own tasks: [docs/ADAPTERS.md](docs/ADAPTERS.md). It speaks Jev's System One format (`/v1/systemone`: typed questions) and Cloudflare's Clairic format (`/v1/clairic`: typed field extraction), with both in one request at `/v1/horopter`. Walkthrough: [docs/API.md](docs/API.md); spec: [docs/openapi.json](docs/openapi.json).
 
