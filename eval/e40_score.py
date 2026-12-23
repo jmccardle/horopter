@@ -9,13 +9,23 @@ mbnli-3-beta, mbnli-3-beta-base, mbnli-3-beta-check). A decoder reference (qwen3
 every set) is appended, as in the research scorer.
 
 noul: predict "true" when P(true) >= 0.5. choice: argmax of probabilities.
+A missing or failed answer counts as wrong (prediction "missing"); the summary reports how many there were.
+Summary accuracies have 95% bootstrap intervals that resample whole rule texts (ShARC tree, ConditionalQA page,
+ProofWriter theory). --compare A,B[;C,D] adds paired differences. Calibration (ECE, Brier, NLL) and the saved abstain
+and relevance fields (abstention AUROC / AURC / ECE against wrong answers) are scored where present.
 Majority baseline = always answer the most frequent gold label of that slice.
 """
 import argparse
 import json
 import os
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from metrics import N_BOOT, acc_ci, auroc, aurc, boot, calibration, ece, interval, wmean  # noqa: E402
 
 DATA = Path(os.environ.get("HOROPTER_DATA", ".")) / "data/v3/e40"
 RAW = Path("results/raw")
@@ -23,11 +33,13 @@ OUT = Path("results")
 SETS = ["proofwriter_cwa_d5_dev", "proofwriter_owa_d5_dev", "sharc_dev", "conditionalqa_dev"]
 MODELS = ["horopter", "horopter-base", "horopter-check"]
 SHORT = {"horopter": "beta", "horopter-base": "base", "horopter-check": "check", "qwen3-30b-a3b": "qwen3-30b"}
+MISSING = "missing"
+COMPARE, BOOT = [], N_BOOT
 ROUTED = "horopter"   # the routed model: its adapters_used are tallied
 
 
 def configure():
-    global DATA, RAW, OUT, MODELS, SHORT, ROUTED
+    global DATA, RAW, OUT, MODELS, SHORT, ROUTED, COMPARE, BOOT
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=str(DATA))
     ap.add_argument("--raw", default=str(RAW))
@@ -35,7 +47,11 @@ def configure():
     ap.add_argument("--models", default=",".join(MODELS))
     ap.add_argument("--short", default="beta,base,check", help="column names for --models")
     ap.add_argument("--routed", default=None, help="routed model (default: the first of --models)")
+    ap.add_argument("--n_boot", type=int, default=N_BOOT)
+    ap.add_argument("--compare", default=None, help="paired differences: 'A,B' or 'A,B;C,D' (model names; A - B)")
     a = ap.parse_args()
+    BOOT = a.n_boot
+    COMPARE = [tuple(x.split(",")) for x in a.compare.split(";")] if a.compare else []
     DATA, RAW, OUT = Path(a.data), Path(a.raw), Path(a.out)
     MODELS = a.models.split(",")
     SHORT = dict(zip(MODELS, a.short.split(","))) | {"qwen3-30b-a3b": "qwen3-30b"}
@@ -84,6 +100,9 @@ def main():
     S, md = {}, ["# E40 scores", "", "Accuracy in %, n in brackets. noul: P(true) >= 0.5; choice: argmax.", ""]
     errors, adapters = Counter(), defaultdict(Counter)
     raw = {(s, m): load(s, m) for s in SETS for m in MODELS}
+    for m1, m2 in COMPARE:
+        if not {m1, m2} <= set(MODELS):
+            raise SystemExit(f"--compare {m1},{m2}: both must be in --models")
     for (s, m), d in raw.items():
         for r in d.values():
             if "error" in r:
@@ -92,14 +111,12 @@ def main():
                 adapters[s][",".join(r.get("adapters_used") or ["none"])] += 1
 
     def collect(s, m, qsel, keys=None):
-        """-> list of (pred, gold, row, qid) over answered questions chosen by qsel(row) -> [qid]."""
+        """-> list of (pred, gold, row, qid) over the questions chosen by qsel(row) -> [qid]; no answer = MISSING."""
         out = []
         for r in rows[s]:
-            a = raw[(s, m)].get(r["id"])
-            if not a or "answers" not in a:
-                continue
+            a = (raw[(s, m)].get(r["id"]) or {}).get("answers") or {}
             for q in qsel(r):
-                out.append((pred(a["answers"][q], keys), r["gold"][q], r, q))
+                out.append((pred(a[q], keys) if q in a else MISSING, r["gold"][q], r, q))
         return out
 
     rows = {s: items_of(s) for s in SETS}
@@ -214,7 +231,7 @@ def main():
 
     # ---- summary
     md += ["## Summary: accuracy per set", "", "| set | majority | " + " | ".join(SHORT[m] for m in MODELS) + " |",
-           "|---|---|---|---|---|"]
+           "|---|---|" + "---|" * len(MODELS)]
     summ = {}
     for s in SETS:
         if s.startswith("proofwriter"):
@@ -226,6 +243,63 @@ def main():
             vals, mj = [S[s][m]["all"] for m in MODELS], majority(gall)
         summ[s] = {"majority": mj, **dict(zip(MODELS, vals))}
         md.append(f"| {s} | {mj} | " + " | ".join(map(str, vals)) + " |")
+    # ---- intervals, calibration, abstention, paired differences
+    grp = {"sharc_dev": lambda r: r["meta"]["tree_id"], "conditionalqa_dev": lambda r: r["meta"]["url"]}
+    sel = {"sharc_dev": lambda r: ["q"]}     # the headline question of each set
+    right, group, S["ci"], S["calibration"], S["abstention"], S["missing"] = {}, {}, {}, {}, {}, {}
+    for s in SETS:
+        for m in MODELS:
+            it = collect(s, m, sel.get(s, allq))
+            right[s, m] = np.array([p == g for p, g, *_ in it], float)
+            group[s] = [grp.get(s, lambda r: r["id"])(r) for _, _, r, _ in it]
+            S["ci"][f"{s}/{m}"] = acc_ci(right[s, m], group[s], n_boot=BOOT)
+            S["missing"][f"{s}/{m}"] = sum(p == MISSING for p, *_ in it)
+            P, G, ab, ur, wr = [], [], [], [], []
+            for p, g, r, q in it:
+                if p == MISSING:
+                    continue
+                a = raw[(s, m)][r["id"]]["answers"][q]
+                names = ["true", "false"] if "noul" in a else list(a["probabilities"])
+                P.append([a["noul"], 1 - a["noul"]] if "noul" in a else [a["probabilities"][n] for n in names])
+                G.append(names.index(g))
+                if a.get("abstain") is not None and a.get("relevance") is not None:
+                    ab.append(a["abstain"])
+                    ur.append(1 - a["relevance"])
+                    wr.append(p != g)
+            S["calibration"][f"{s}/{m}"] = calibration(P, G)
+            if ab:
+                S["abstention"][f"{s}/{m}"] = {"n": len(ab), "auroc": round(auroc(wr, ab), 3), "aurc": round(aurc(ab, wr), 4),
+                                               "ece": round(ece(ab, wr), 4), "error_rate": round(float(np.mean(wr)), 4),
+                                               "p_unrelated_mean": round(float(np.mean(ur)), 4)}
+                if s == "sharc_dev":     # does the relevance signal separate the rules that do not address the question?
+                    S["abstention"][f"{s}/{m}"]["irrelevant_auroc_relevance"] = round(
+                        auroc([g == "irrelevant" for p, g, *_ in it if p != MISSING], ur), 3) if len(ur) == len(P) else None
+    f = lambda v: f"{v[0]}–{v[1]}" if v else "—"  # noqa: E731
+    md += ["", "95% bootstrap intervals (ShARC: 4-way):", "", "| model | " + " | ".join(SETS) + " |", "|---|" + "---|" * len(SETS)]
+    md += [f"| {SHORT[m]} | " + " | ".join(f(S["ci"][f"{s}/{m}"]) for s in SETS) + " |" for m in MODELS]
+    md += ["", "Calibration (ECE / Brier / NLL):", "", "| model | " + " | ".join(SETS) + " |", "|---|" + "---|" * len(SETS)]
+    md += [f"| {SHORT[m]} | " + " | ".join(" / ".join(str(v) for v in S["calibration"][f"{s}/{m}"].values()) or "—" for s in SETS)
+           + " |" for m in MODELS]
+    if S["abstention"]:
+        md += ["", "Abstention (served abstain.p) against wrong answers: AUROC / AURC / ECE:", "",
+               "| model | " + " | ".join(SETS) + " | ShARC irrelevant AUROC of the relevance signal |", "|---|" + "---|" * (len(SETS) + 1)]
+        for m in MODELS:
+            v = [S["abstention"].get(f"{s}/{m}") for s in SETS]
+            if any(v):
+                ir = (S["abstention"].get(f"sharc_dev/{m}") or {}).get("irrelevant_auroc_relevance")
+                md.append(f"| {SHORT[m]} | " + " | ".join(f"{x['auroc']} / {x['aurc']} / {x['ece']}" if x else "—" for x in v) + f" | {ir} |")
+    S["compare"] = []
+    for m1, m2 in COMPARE:
+        d = {}
+        for s in SETS:
+            x = 100 * (right[s, m1] - right[s, m2])
+            d[s] = [round(float(x.mean()), 1), *interval(wmean(x, boot(group[s], n_boot=BOOT)))]
+        S["compare"].append({"a": m1, "b": m2, "diff": d})
+    if COMPARE:
+        md += ["", "Paired differences A − B [95% interval], points:", "", "| A | B | " + " | ".join(SETS) + " |", "|---|---|" + "---|" * len(SETS)]
+        md += [f"| {c['a']} | {c['b']} | " + " | ".join("{:+} [{}, {}]".format(*c["diff"][s]) for s in SETS) + " |" for c in S["compare"]]
+
+    md += ["", "Missing answers (counted wrong): " + (", ".join(f"{k} {n}" for k, n in S["missing"].items() if n) or "none")]
     md += ["", f"Router ({ROUTED}) adapters used: " + "; ".join(f"{s} {dict(c)}" for s, c in adapters.items()),
            "", "Request errors: " + (", ".join(f"{s}/{m} {n}" for (s, m), n in errors.items()) or "none")]
     S["summary"], S["adapters_used_by_router"], S["errors"] = summ, {s: dict(c) for s, c in adapters.items()}, \

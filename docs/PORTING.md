@@ -41,6 +41,7 @@ The research paths are relative to the research repository root.
 | `training/fit_abstain_head.py` | `experiments/v3/e35_abstention_head/features.py` + `export_head.py` (+ `Head` from `train_eval.py`) | subcommands `features` and `fit` |
 | `training/data/*.py` | `experiments/v3/e38_effort_probes/{policy_gen,node_data,check_v2_data,cf_pairs,compile_real}.py`, `experiments/v3/e39_beta2_data/build_prod2.py`, `experiments/v3/e34_production_data/{build,lengths,common}.py` (+ `caps.json`) | data builders and generators |
 | `training/data/policy_gen3.py`, `training/data/build_prod3.py` | `experiments/v3/e47_beta3_data/{policy_gen3,build_prod3}.py` | `--data_root`, `--bench`, `--sharc` arguments; the E40 ShARC constants come from `eval/e40_build_sets.py` |
+| `training/data/{build_prod4,audit_fixes}.py`, `training/check_prod4.py`, `eval/metrics.py` | new | label fixes for the next data build, and metrics shared by the scorers; not in the research repo |
 | `training/check_prod3.py` | new | rebuilds `prod3` and compares hashes with a reference build |
 | `training/extract/{cats,score,gen}.py`, `train_extract.py` | `experiments/v3/e43_extract/` (same names) | data under `$HOROPTER_EXTRACT_DATA`; `gen.py` endpoints only from `E43_LLM` |
 | `training/extract/{gen_punct,train_punct}.py`, `gen_ha.py` | `experiments/v3/e56_span_punct/`, `e56b_hard_absent/` | same |

@@ -63,7 +63,8 @@ def bcfg():
 def mismatched_rows(rows, rng, n, by_src, max_len=None, batch=None):
     """n (other-state, items) pairs; half the donors come from the same source (near-miss negatives). Under
     --max_tokens the questions come from the batch's own rows (batch) and the donor state is no longer than the
-    batch's longest state (max_len), so a mismatched pack cannot blow the padded-token budget."""
+    batch's longest state (max_len), so a mismatched pack cannot blow the padded-token budget.
+    Questions with a "topic" (prod4) are not asked of a donor state of the same topic: there they are related."""
     out = []
     for _ in range(n):
         r, its = batch[rng.randrange(len(batch))] if batch else rows[rng.randrange(len(rows))]
@@ -71,12 +72,16 @@ def mismatched_rows(rows, rng, n, by_src, max_len=None, batch=None):
             its = [it for it in its if not it.get("generic")]
             if not its:
                 continue
+        its0 = its
         pool = by_src[r["source"]] if rng.random() < 0.5 and len(by_src[r["source"]]) > 1 else None
         for _ in range(5):
             d = pool[rng.randrange(len(pool))] if pool else rows[rng.randrange(len(rows))][0]
             if d["id"] != r["id"] and d["state"] != r["state"] and \
                     not (MM_GROUP and d.get("group") is not None and d.get("group") == r.get("group")) and \
                     (max_len is None or state_len(d) <= max_len):
+                its = [it for it in its0 if not it.get("topic") or it["topic"] != d.get("topic")]
+                if not its:          # every question is still a fair question about this donor: draw another one
+                    continue
                 out.append((d["state"], its))
                 break
     return out
@@ -114,6 +119,7 @@ def load_prod(prod, root, drop, kept, drows):
             if not d.get("k") or r["source"] in drop or not kept(r["state"]) or (f"pool_{pool}", r["id"]) in drows:
                 continue
             r["group"] = d.get("g") or "s|" + str(hash(r["state"].strip()))
+            r["topic"] = d.get("tp")
             its = []
             for qid, q in r["questions"].items():
                 t = d["q"].get(qid)
@@ -125,7 +131,8 @@ def load_prod(prod, root, drop, kept, drows):
                     continue
                 its.append({"row": r["id"], "qid": qid, "q": q, "type": q["type"], "src": r["source"],
                             "heldout": r.get("heldout"), "gold": None, "t": {}, "target": np.asarray(t["t"]),
-                            "stance": t.get("st"), "abst": t.get("ab"), "generic": bool(t.get("gq"))})
+                            "stance": t.get("st"), "generic": bool(t.get("gq")),
+                            "topic": d.get("tp") if t.get("tq") else None, "no_rel": bool(t.get("nr"))})
             if not its:
                 continue
             s_tok, q_tok = ln.get(r["id"], (len(r["state"]) // 3, 0))
@@ -286,6 +293,8 @@ def main():
     ap.add_argument("--ckpt_dir", default=None, help="mid-run checkpoint dir (default <out_dir>/ckpt)")
     ap.add_argument("--skip_oom", type=int, default=0, help="skip a batch that runs out of GPU memory (logged) "
                                                            "instead of crashing")
+    ap.add_argument("--split_oom", type=int, default=0, help="roles / conflict / evidence batches that run out of GPU "
+                    "memory are redone one pack at a time with accumulated gradients (before --skip_oom applies)")
     ap.add_argument("--resume", default=None, help="a --save_every checkpoint: continue the run from its step (same flags)")
     ap.add_argument("--dry_run", type=int, default=0, help="CPU: build every stream and one epoch of batches, collate "
                                                            "a sample, report counts and lengths, exit (no model)")
@@ -446,8 +455,26 @@ def main():
         saver[0] = threading.Thread(target=write_ckpt, args=(state, d, d / f"step{step:06d}.pt"))
         saver[0].start()
 
+    def nli_step(packs, k):
+        b = col_e(packs) if k == "e" else col_r(packs)
+        if k == "c":   # supervise only the refute (CONFLICT) state channel
+            b = JE.conflict_only(b)
+        b = to(b, DEV)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
+            out = model(b)
+        loss, l_r, l_e = roles_loss(out, b, CHANS, a.ev_weight, a.loc_weight)
+        if k == "c":   # contradiction-only pairs: evidence supervision only; their single label must not train stance
+            loss = loss - F.cross_entropy(out["rel"], b["labels"])
+        return a.w_nli * loss, l_r.item(), l_e.item()
+
+    def backward_by_pack(packs, k):
+        """The batch one pack at a time, gradients accumulated (each pack weighted 1 / n; channel means are per pack)."""
+        for p in packs:
+            (nli_step([p], k)[0] / len(packs)).backward()
+
     model.train()
     for step, k in enumerate(kinds[start:], start + 1):
+        oom = False
         try:
             if k == "t":
                 batch = next(st)
@@ -462,28 +489,34 @@ def main():
                     l_ans = l_ans + a.typed_stance * typed_stance_loss(res, flat, bool(a.stance_undet))
                 y = torch.tensor([0.0] * sum(len(its) for _, its in batch) + [1.0] * sum(len(its) for _, its in mm),
                                  device=DEV)
-                l_rel = F.binary_cross_entropy_with_logits(ul.float(), y)
+                rw = torch.tensor([0.0 if it.get("no_rel") else 1.0 for it in flat] + [1.0] * (len(y) - len(flat)), device=DEV)
+                l_rel = (F.binary_cross_entropy_with_logits(ul.float(), y, reduction="none") * rw).sum() / rw.sum().clamp(min=1)
                 loss = l_ans + a.w_rel * l_rel
                 acc["ans"].append(l_ans.item())
                 acc["relv"].append(l_rel.item())
             else:
-                b = col_e(next(se)) if k == "e" else col_r(next(sr) if k == "r" else next(sc))
-                if k == "c":   # supervise only the refute (CONFLICT) state channel
-                    b = JE.conflict_only(b)
-                b = to(b, DEV)
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=DEV == "cuda"):
-                    out = model(b)
-                loss, l_r, l_e = roles_loss(out, b, CHANS, a.ev_weight, a.loc_weight)
-                if k == "c":   # contradiction-only pairs: evidence supervision only; their single label must not train stance
-                    loss = loss - F.cross_entropy(out["rel"], b["labels"])
-                loss = a.w_nli * loss
-                acc[f"{k}_rel"].append(l_r.item())
-                acc[f"{k}_ev"].append(l_e.item())
+                packs = next(se if k == "e" else sr if k == "r" else sc)
+                loss, l_r, l_e = nli_step(packs, k)
+                acc[f"{k}_rel"].append(l_r)
+                acc[f"{k}_ev"].append(l_e)
             loss.backward()
-        except torch.OutOfMemoryError:   # --skip_oom: drop one oversized batch instead of killing the run
-            if not a.skip_oom:
+        except torch.OutOfMemoryError:
+            if not a.skip_oom and not (a.split_oom and k != "t"):
                 raise
-            loss = out = b = res = ul = l_ans = l_rel = l_r = l_e = None
+            oom = True
+        if oom:   # outside the except block: the exception holds the failed graph
+            loss = b = res = ul = l_ans = l_rel = l_r = l_e = None
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            if a.split_oom and k != "t":
+                try:
+                    backward_by_pack(packs, k)
+                    oom = False
+                    print(f"[{a.name}] step {step} ({k}): out of memory, redone one pack at a time", flush=True)
+                except torch.OutOfMemoryError:
+                    if not a.skip_oom:
+                        raise
+        if oom:   # --skip_oom: drop one oversized batch instead of killing the run
             opt.zero_grad(set_to_none=True)
             torch.cuda.empty_cache()
             print(f"[{a.name}] step {step} ({k}): out of memory, batch skipped", flush=True)

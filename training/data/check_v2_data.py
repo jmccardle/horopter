@@ -133,7 +133,9 @@ def ngrams(t, n=13):
     return {" ".join(w[i:i + n]) for i in range(len(w) - n + 1)}
 
 
-def assemble(seed):
+def assemble(seed, split="first", tag="v2"):
+    """split first: policies 0, 10, 20, ... are the dev set, as in the beta data. Domains are assigned round-robin over 30,
+    so those policies cover only 3 domains. split stratified: one policy in ten of every domain."""
     gen = load_gen()
     blind = {}
     for rec in map(json.loads, open(D / "ck2_verify.jsonl")):
@@ -147,10 +149,14 @@ def assemble(seed):
     st_ = Counter()
     rows = []
     for gid, g in sorted(gen.items()):
-        if ngrams(g["policy"]) & bench:
+        seen = ngrams(g["policy"])
+        if split == "stratified":                    # also the case texts and fields (the beta check: policy only)
+            seen = set().union(seen, *(ngrams(st) for j, c in enumerate(g["cases"]) for st in states(g, j, c).values()))
+        if seen & bench:
             st_["policy_dropped_13gram"] += 1
             continue
-        held = int(gid.split("_")[1]) % 10 == 0      # 10% of policies held out as a dev set (not trained)
+        i = int(gid.split("_")[1])                   # 10% of policies held out as a dev set (not trained)
+        held = (i // len(DOMAINS)) % 10 == 0 if split == "stratified" else i % 10 == 0
         for j, c in enumerate(g["cases"]):
             for reg, st in states(g, j, c).items():
                 qs, gold = {}, {}
@@ -175,16 +181,16 @@ def assemble(seed):
     v1 = [json.loads(l) for l in open(D / "check_train.jsonl")]
     allr = v1 + train
     random.Random(seed).shuffle(allr)
-    with open(D / "check_train_v2.jsonl", "w") as f:
+    with open(D / f"check_train_{tag}.jsonl", "w") as f:
         for r in allr:
             f.write(json.dumps(r) + "\n")
-    with open(D / "check_dev_v2.jsonl", "w") as f:
+    with open(D / f"check_dev_{tag}.jsonl", "w") as f:
         for r in dev:
             f.write(json.dumps(r) + "\n")
     res = dict(st_) | {"policies": len(gen), "v2_train_rows": len(train), "v2_dev_rows": len(dev), "v1_rows": len(v1),
                        "v2_train_questions": sum(len(r["questions"]) for r in train)}
     RESULTS.mkdir(parents=True, exist_ok=True)
-    json.dump(res, open(RESULTS / "check_v2_data.json", "w"), indent=1)
+    json.dump(res, open(RESULTS / f"check_{tag}_data.json", "w"), indent=1)
     print(json.dumps(res, indent=1))
 
 
@@ -193,15 +199,20 @@ def main():
     ap.add_argument("cmd", choices=["build", "verify", "assemble"])
     ap.add_argument("--n", type=int, default=600)
     ap.add_argument("--seed", type=int, default=5)
+    ap.add_argument("--split", default="first", choices=["first", "stratified"], help="assemble: dev policies (first = "
+                                                                                    "the beta data, 3 domains only)")
+    ap.add_argument("--tag", default="v2", help="assemble: output check_{train,dev}_<tag>.jsonl")
     ap.add_argument("--data_dir", default=None, help="default $HOROPTER_DATA/data/v3/e38")
     ap.add_argument("--bench", default=None, help="assemble: E37 bench JSONL for the 13-gram check (required)")
     ap.add_argument("--results", default="results")
     a = ap.parse_args()
     global D, BENCH, RESULTS
     D, BENCH, RESULTS = Path(a.data_dir) if a.data_dir else D, a.bench, Path(a.results)
+    if a.split == "stratified" and a.tag == "v2":
+        ap.error("--split stratified needs its own --tag (v2 is the beta data)")
     if a.cmd == "assemble" and not BENCH:
         ap.error("assemble needs --bench (decontamination against the eval bench)")
-    {"build": lambda: build(a.n, a.seed), "verify": verify, "assemble": lambda: assemble(a.seed)}[a.cmd]()
+    {"build": lambda: build(a.n, a.seed), "verify": verify, "assemble": lambda: assemble(a.seed, a.split, a.tag)}[a.cmd]()
 
 
 if __name__ == "__main__":

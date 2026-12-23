@@ -6,8 +6,9 @@
 
 Data: JSONL rows {id, source, state, questions: {qid: typed question}, gold: {qid: {"probabilities": {option: p}}}}.
 Loss = typed CE (soft targets: the row's gold distribution) + typed stance (support t, refute 1 - t), as the trunk was
-trained. Heads (relation, evidence, answer tau) train with the adapter. The last --dev_n rows are a dev split
-(accuracy against the target argmax, reported for the trunk alone and with the adapter).
+trained. Heads (relation, evidence, answer tau) train with the adapter. The dev split is about --dev_n rows (accuracy
+against the target argmax, reported for the trunk alone and with the adapter): whole groups of rows that share a
+document, a policy or a counterfactual pair (--dev_split tail = the last rows, as the beta adapters were trained).
 -> <out>/adapter.safetensors + adapter.json (+ train_log.json); <out> = --out or
    $HOROPTER_OUTPUTS/adapters/<trunk dir name>/<name>
 """
@@ -16,6 +17,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -32,6 +34,33 @@ from horopter.packing import typed_pack  # noqa: E402
 
 def peak_gb():
     return torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+
+
+def group_of(r):
+    """Rows of one group must not be split between train and dev: an explicit "group", the generated policy (both twins
+    and both registers), else the state text."""
+    if r.get("group"):
+        return r["group"]
+    m = re.match(r"(pol\d+|p3\d+|ck2_\d+)", r["id"])
+    return m.group(1) if m else "s|" + (r["state"] if isinstance(r["state"], str) else json.dumps(r["state"])).strip()
+
+
+def split_dev(rows, dev_n, how="group", seed=13):
+    """-> (train, dev), row order kept. group: random whole groups until dev has dev_n rows."""
+    if how == "tail" or not dev_n:
+        return (rows[:-dev_n], rows[-dev_n:]) if dev_n else (rows, [])
+    size = {}
+    for r in rows:
+        size[group_of(r)] = size.get(group_of(r), 0) + 1
+    order, dev, n = sorted(size), set(), 0
+    random.Random(seed).shuffle(order)
+    for g in order:
+        if n >= dev_n:
+            break
+        if n + size[g] <= 1.2 * dev_n:       # one very large group must not become the dev set
+            dev.add(g)
+            n += size[g]
+    return [r for r in rows if group_of(r) not in dev], [r for r in rows if group_of(r) in dev]
 
 
 def dev_acc(st, rows):
@@ -56,7 +85,11 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4, help="LoRA lr")
     ap.add_argument("--head_lr", type=float, default=3e-4)
     ap.add_argument("--typed_stance", type=float, default=1.0)
+    ap.add_argument("--stance_undet", default="0", choices=["0", "1", "free"],
+                    help="typed stance targets: 0 = undetermined 0 (beta adapters); 1 = the trunk's split by determinacy; "
+                         "free = supervise support vs the rest only, the refute / undetermined split stays the trunk's")
     ap.add_argument("--dev_n", type=int, default=300)
+    ap.add_argument("--dev_split", default="group", choices=["group", "tail"])
     ap.add_argument("--max_state", type=int, default=512, help="state window in tokens while training this adapter")
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--description", default=None, help="adapter.json description: what its questions are about "
@@ -74,7 +107,8 @@ def main():
     if st.r != a.r:
         raise SystemExit(f"--r {a.r}: the trunk's config sets LoRA rank {st.r}")
     rows = [json.loads(l) for l in open(a.data)]
-    rows, dev = rows[:-a.dev_n], rows[-a.dev_n:]
+    rows, dev = split_dev(rows, a.dev_n, a.dev_split, a.seed)
+    undet = {"0": False, "1": True, "free": "free"}[a.stance_undet]
     train = []
     for r in rows:
         its = [it for it in runtime.items_of(r) if it["target"] is not None]
@@ -104,7 +138,7 @@ def main():
         flat = [it for _, its in batch for it in its]
         loss = typed_loss(res, flat)
         if a.typed_stance:
-            loss = loss + a.typed_stance * typed_stance_loss(res, flat)
+            loss = loss + a.typed_stance * typed_stance_loss(res, flat, undet)
         loss.backward()
         torch.nn.utils.clip_grad_norm_([p for g in groups for p in g["params"]], 1.0)
         opt.step()
@@ -124,7 +158,7 @@ def main():
     save_file(sd, str(out_dir / "adapter.safetensors"))
     meta = {"name": a.name, "trunk": trunk.name, "base": st.base, "p": st.run, "r": a.r, "kind": "loraq+heads",
             "data": Path(a.data).name, "train_rows": len(train), "steps": steps, "lr": a.lr, "head_lr": a.head_lr,
-            "max_state": a.max_state, "train_sec": train_sec, "dev_acc_p": p_acc, "dev_acc": a_acc,
+            "max_state": a.max_state, "stance_undet": a.stance_undet, "dev_split": a.dev_split, "train_sec": train_sec, "dev_acc_p": p_acc, "dev_acc": a_acc,
             "peak_mem_gb": round(peak_gb(), 1), "adapter_mb": round(sum(v.numel() for v in sd.values()) * 4 / 2**20, 1)}
     if a.description:
         meta["description"] = a.description

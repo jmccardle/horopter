@@ -18,7 +18,7 @@ The state is encoded once, without seeing any question, and cached. Each questio
 
 Built on [Ettin](https://huggingface.co/jhu-clsp/ettin-encoder-1b) encoders (400M and 1B), from Fight Fire with Fire Robotics.
 
-## Stat## Status
+## Status
 
 Beta-3, **2026-11-04**: [horopter-0.4B](https://huggingface.co/jmccardle/horopter-0.4B) (`horopter-0.4b-20261104`) and [horopter-1B](https://huggingface.co/jmccardle/horopter-1B) (`horopter-1b-20261104`). Router + adapters, one pass:
 
@@ -27,7 +27,9 @@ Beta-3, **2026-11-04**: [horopter-0.4B](https://huggingface.co/jmccardle/horopte
 | grounding (LLM-AggreFact balanced accuracy) | 75.2 | 75.0 | 75.7 | 77.2 |
 | 4-way relation (macro-F1) | 78.9 | 77.0 | 78.6 | 75.3 |
 | multi-step policy decisions (JevBench hard) | 40.5 | 39.6 | 40.5 | 64.0 |
-| real rule text, ShARC 4-way (yes / no / irrelevant / more info) | 82.3 | 78.6 | 54.3 | 64.8 (Qwen3-30B-A3B) |
+| real rule text, ShARC 4-way (yes / no / irrelevant / more info) ¹ | 82.3 | 78.6 | 54.3 | 64.8 (Qwen3-30B-A3B) |
+
+¹ Beta-3 trains on ShARC's training split, in this same prompt format. The 82.3 and 78.6 are on its dev split, which shares no rule text with train: held out, but not a new distribution. The first release was not trained on ShARC, and the decoder was used as released, so this row is not a like-for-like comparison.
 
 The full tables and limits are in the model cards.
 - Grounding and relation are level with 4–9B decoders.
@@ -35,9 +37,9 @@ The full tables and limits are in the model cards.
 - Beta-3 adds rule-application data whose outcome is "more information needed" or "does not apply". The first release almost never gave those answers on real rule text.
 - The model repos also bundle an `extract` adapter for `fields` requests.
 
-The first release (2026-10-20) stays available as the HF revisions `horopter-0.4b-20261020` and `horopter-1b-20261020`, e.g. `horopter.load("jmccardle/horopter-1B@horopter-1b-20261020")`. Recipes: [beta-2](training/recipes/beta2.md), [beta-3](training/recipes/beta3.md).
+The first release (2026-10-20) stays available as the HF revisions `horopter-0.4b-20261020` and `horopter-1b-20261020`, e.g. `horopter.load("jmccardle/horopter-1B@horopter-1b-20261020")`. Recipes: [beta-2](training/recipes/beta2.md), [beta-3](training/recipes/beta3.md); data for the next version: [prod4](training/recipes/prod4.md).
 
-ut
+## Layout
 
 ```
 horopter/     model, packing, losses, runtime (adapters), evidence, abstention, fields (typed extraction), api + server (wire format)

@@ -98,7 +98,10 @@ def sharc_rows(k):
     return rows
 
 
-def main():
+def main(audit=False):
+    """audit: the prod4 build (build_prod4.py): same streams, label fixes from audit_fixes.py, other output names."""
+    global ROOT, SRC, OUT, D47, SHARC
+    name, pk = ("prod4", "e64") if audit else ("prod3", "e47")
     ap = argparse.ArgumentParser()
     ap.add_argument("--n_policy", type=int, default=6000)
     ap.add_argument("--n_policy_ev", type=int, default=3000, help="cap on policy evidence entries")
@@ -112,11 +115,11 @@ def main():
     ap.add_argument("--policy_eval", default=None, help="policy_v0 eval set (default data/v3/e38/policy_v0.jsonl)")
     ap.add_argument("--data_root", default=None, help="default $HOROPTER_DATA or the current directory")
     ap.add_argument("--tokenizer", default="jhu-clsp/ettin-encoder-1b", help="length counts (the Ettin sizes share it)")
+    ap.add_argument("--check_tag", default="v3s" if audit else "v2", help="check_v2_data.py assemble --tag")
     a = ap.parse_args()
-    global ROOT, SRC, OUT, D47, SHARC
     if a.data_root:
         ROOT = Path(a.data_root).resolve()
-        SRC, OUT, D47 = ROOT / "data/v3/prod", ROOT / "data/v3/prod3", ROOT / "data/v3/e47"
+    SRC, OUT, D47 = ROOT / "data/v3/prod", ROOT / f"data/v3/{name}", ROOT / f"data/v3/{pk}"
     B2.ROOT, B2.D38 = ROOT, ROOT / "data/v3/e38"       # check2_rows / cf_rows read E39's inputs through its globals
     SHARC = Path(a.sharc)
     policy_eval = Path(a.policy_eval) if a.policy_eval else B2.D38 / "policy_v0.jsonl"
@@ -138,12 +141,19 @@ def main():
     pol, pol_ev = policy_rows(a.n_policy, rng, a.k_policy, held)
     rng.shuffle(pol_ev)
     sh = sharc_rows(a.k_sharc)
-    ck = B2.check2_rows(a.k_check)
+    check_file = B2.D38 / f"check_train_{a.check_tag}.jsonl"
+    if audit and not check_file.exists():
+        ap.error(f"{check_file} not found: check_v2_data.py assemble --split stratified --tag {a.check_tag}")
+    ck = B2.check2_rows(a.k_check, check_file)
     cf, cf_ev = B2.cf_rows(a.k_cf)
     bench = set()
     for r in map(json.loads, open(a.bench)):
         bench |= B2.ngrams(r["state"] if isinstance(r["state"], str) else json.dumps(r["state"]))
     stats, keep = Counter(), []
+    if audit:
+        import audit_fixes as AF
+        cf, cf_ev = AF.fix_cf(cf, cf_ev, SRC, ROOT, stats)
+        AF.mark_topics(pol, sh, ck, cf, SRC, stats)
     for row, tg in pol + sh + ck + cf:
         if B2.ngrams(row["state"]) & bench:
             stats[f"dropped_13gram_{row['source']}"] += 1
@@ -164,11 +174,11 @@ def main():
             dst = OUT / sub / f.name
             if not dst.exists():
                 os.symlink(f.resolve(), dst)
-    pool = D47 / "pool_e47.jsonl"
+    pool = D47 / f"pool_{pk}.jsonl"
     with open(pool, "w") as f:
         for r, _ in keep:
             f.write(json.dumps({k: v for k, v in r.items() if k != "kind"}) + "\n")
-    with gzip.open(OUT / "targets/e47.jsonl.gz", "wt") as f:
+    with gzip.open(OUT / f"targets/{pk}.jsonl.gz", "wt") as f:
         for _, t in keep:
             f.write(json.dumps(t) + "\n")
     from transformers import AutoTokenizer
@@ -176,24 +186,24 @@ def main():
     s_len = [len(tok(r["state"], add_special_tokens=False)["input_ids"]) for r, _ in keep]
     q_len = [sum(len(tok(q["instructions"], add_special_tokens=False)["input_ids"]) + 4 * (1 + len(B2.options(q)))
                  for q in r["questions"].values()) for r, _ in keep]
-    json.dump({"ids": [r["id"] for r, _ in keep], "s": s_len, "q": q_len}, gzip.open(OUT / "lengths/e47.json.gz", "wt"))
+    json.dump({"ids": [r["id"] for r, _ in keep], "s": s_len, "q": q_len}, gzip.open(OUT / f"lengths/{pk}.json.gz", "wt"))
     stats["over_window_2048"] = sum(s > 2048 for s in s_len)
-    with gzip.open(OUT / "evidence_prod3.jsonl.gz", "wt") as f:
+    with gzip.open(OUT / f"evidence_{name}.jsonl.gz", "wt") as f:
         for line in gzip.open(SRC / "evidence_a25.jsonl.gz", "rt"):
             f.write(line)
         for e in ev_new:
             f.write(json.dumps(e) + "\n")
     man = json.load(open(SRC / "manifest.json"))
-    man["pools"]["e47"] = str(pool.relative_to(ROOT))
-    man["evidence"] = str((OUT / "evidence_prod3.jsonl.gz").relative_to(ROOT))
+    man["pools"][pk] = str(pool.relative_to(ROOT))
+    man["evidence"] = str((OUT / f"evidence_{name}.jsonl.gz").relative_to(ROOT))
     args = {k: v for k, v in vars(a).items() if k in ("n_policy", "n_policy_ev", "k_policy", "k_sharc", "k_check", "k_cf", "seed")}
-    man["built_e47"] = {"by": "training/data/build_prod3.py", "args": args, "stats": dict(stats)}
+    man[f"built_{pk}"] = {"by": f"training/data/build_{name}.py", "args": args, "stats": dict(stats)}
     for f in ("eval_a25_dev.jsonl", "eval_a25_test.jsonl", "eval_a25_split.json"):
         dst = OUT / f
         if not dst.exists():
             os.symlink((SRC / f).resolve(), dst)
     json.dump(man, open(OUT / "manifest.json", "w"), indent=1)
-    json.dump(dict(stats), open(OUT / "prod3_stats.json", "w"), indent=1)
+    json.dump(dict(stats), open(OUT / f"{name}_stats.json", "w"), indent=1)
     print(json.dumps(dict(stats), indent=1))
 
 

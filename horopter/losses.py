@@ -3,7 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from .model import UNREL, unrel_logit
+from .model import SUP, UNREL, unrel_logit
 from .packing import to
 
 
@@ -35,17 +35,28 @@ def typed_loss(res, its):
     return torch.stack(ls).mean()
 
 
+def free_stance_ce(rel, t):
+    """Per option block: -(t log p(support) + (1 - t) log(p(refute) + p(undetermined)))."""
+    lp = F.log_softmax(rel[:, :UNREL].float(), -1)
+    return -(t * lp[:, SUP] + (1 - t) * torch.logsumexp(lp[:, SUP + 1:], -1))
+
+
 def typed_stance_loss(res, its, stance_undet=False):
     """Stance targets on typed option blocks: support = the answer target t_k, refute = 1 - t_k (single-answer choice
     and complementary noul: the state supporting another option excludes this one), undetermined = 0. Score
     questions are skipped (their levels are not exclusive hypotheses).
     stance_undet: precomputed [support, refute, undet] rows (it["stance"]) where present, else 1 - t_k is split
-    between refute and undetermined by the determinacy max_k t_k."""
+    between refute and undetermined by the determinacy max_k t_k.
+    stance_undet = "free": only support vs not-support is supervised (1 - t_k on refute + undetermined together), so
+    an adapter keeps the trunk's split between the two instead of being trained to undetermined = 0."""
     ls = []
     for (_, rel), it in zip(res, its):
         if it["type"] == "score":
             continue
         t = torch.tensor(it["target"], device=rel.device, dtype=torch.float32)
+        if stance_undet == "free":
+            ls.append(free_stance_ce(rel, t).mean())
+            continue
         if stance_undet and it.get("stance") is not None:
             tgt = torch.tensor(it["stance"], device=rel.device, dtype=torch.float32)
         elif stance_undet:

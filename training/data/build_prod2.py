@@ -103,12 +103,13 @@ def policy_rows(n, rng, k):
     return rows, ev
 
 
-def check2_rows(k):
+def check2_rows(k, path=None):
     rows = []
-    if not (D38 / "check_train_v2.jsonl").exists():
+    path = path or D38 / "check_train_v2.jsonl"
+    if not path.exists():
         print("WARNING: no check_train_v2.jsonl yet (E38f); check2 stream empty", flush=True)
         return rows
-    for r in map(json.loads, open(D38 / "check_train_v2.jsonl")):
+    for r in map(json.loads, open(path)):
         if r.get("source") != "e38_check_v2":
             continue                                   # v1 template checks are covered by the policy stream
         tg = {k: target(r["questions"][k], g["probabilities"]["true"] > 0.5)[0] for k, g in r["gold"].items()}

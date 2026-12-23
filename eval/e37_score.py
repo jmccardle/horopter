@@ -15,15 +15,23 @@ Metrics:
   jevbench_* / jf100   accuracy (argmax vs gold); JF100 also pair consistency (both items of a pair right)
   aggrefact            balanced accuracy at P(true) >= 0.5 per dataset, macro over datasets; also the macro over the
                        9 datasets outside the prod a25 evidence stream (RAGTruth and WiCE excluded)
-  e0_test              4-way accuracy and macro-F1; IRRELEVANT-vs-rest AUROC from p(unrelated)
+  e0_test              4-way accuracy and macro-F1; IRRELEVANT-vs-rest AUROC from the probability of the "unrelated"
+                       option of the 4-way choice (not the question-block relevance signal)
+  calibration          ECE of the top answer, Brier (sum over options), NLL of gold, on the answered items
+Every headline number has a 95% bootstrap interval (<metric>_ci; JF100 resamples pairs, AggreFact inside each dataset).
+--compare A,B[;C,D] adds paired bootstrap differences (A - B): use those, not overlapping intervals, to gate a change.
 Missing answers count as wrong and are reported (coverage).
 """
 import argparse
 import json
+import sys
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from metrics import N_BOOT, acc_ci, auroc, boot, calibration, interval, wauroc, wmean  # noqa: E402
 
 RAW = Path("results/raw")     # --raw
 E00_RAW = None                # --e0_raw
@@ -71,14 +79,6 @@ def probs(q, a):
     return names, np.array([float(a["probabilities"][n]) for n in names])
 
 
-def auroc(y, s):
-    y, s = np.asarray(y, bool), np.asarray(s, float)
-    if y.all() or not y.any():
-        return float("nan")
-    r = np.argsort(np.argsort(s)) + 1
-    return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
-
-
 def load_raw(system):
     ans = {}
     p = RAW / f"{system}.jsonl"
@@ -107,7 +107,19 @@ def load_raw(system):
     return ans
 
 
-def score(rows, ans):
+def wbacc(gold, right, ds, W):
+    """Macro over datasets of the balanced accuracy, for every bootstrap draw (rows of W)."""
+    out = []
+    for d in np.unique(ds):
+        t, f = (ds == d) & gold, (ds == d) & ~gold
+        if t.any() and f.any():
+            with np.errstate(invalid="ignore", divide="ignore"):
+                out.append(50 * (wmean(right[t], W[:, t]) + wmean(right[f], W[:, f])))
+    return np.mean(out, 0)
+
+
+def score(rows, ans, n_boot=N_BOOT, keep=None):
+    """keep: a dict that receives the per-item results of each set, for paired comparisons."""
     by_set = defaultdict(list)
     for r in rows:
         by_set[r["set"]].append(r)
@@ -127,7 +139,17 @@ def score(rows, ans):
         cov = float(np.mean([x[3] for x in recs]))
         right = [bool(ok and str(names[int(np.argmax(p))]) == str(g)) for r, names, p, ok, g in recs]
         res = {"n": len(recs), "coverage": round(cov, 4)}
+        okr = [(p, [str(n) for n in names].index(str(g))) for r, names, p, ok, g in recs
+               if ok and str(g) in [str(n) for n in names]]
+        res.update(calibration([p for p, _ in okr], [g for _, g in okr]))
+        if keep is not None:
+            keep[s] = {"id": [x[0]["id"] for x in recs], "right": np.array(right, float),
+                       "group": [x[0].get("pair") or x[0]["id"] for x in recs]}
         if s == "aggrefact":
+            G, D = np.array([bool(x[4]) for x in recs]), np.array([x[0]["dataset"] for x in recs])
+            Rt = np.array([bool(x[3] and (x[2][0] >= 0.5) == bool(x[4])) for x in recs], float)
+            if keep is not None:
+                keep[s].update(right=Rt, gold=G, ds=D)
             per = {}
             for d in sorted({r["dataset"] for r in rs}):
                 sub = [x for x in recs if x[0]["dataset"] == d]
@@ -137,6 +159,10 @@ def score(rows, ans):
             res["bacc_per_dataset"] = per
             res["bacc_macro"] = round(float(np.mean(list(per.values()))), 1)
             res["bacc_macro_outside_a25"] = round(float(np.mean([v for k, v in per.items() if k not in IN_A25])), 1)
+            if cov:
+                W, o = boot([x[0]["id"] for x in recs], D, n_boot), ~np.isin(D, list(IN_A25))
+                res["bacc_macro_ci"] = interval(wbacc(G, Rt, D, W))
+                res["bacc_macro_outside_a25_ci"] = interval(wbacc(G[o], Rt[o], D[o], W[:, o]))
             clean = {}
             for d in sorted({r["dataset"] for r in rs}):   # 13-gram clean items only (decontam.py)
                 sub = [x for x in recs if x[0]["dataset"] == d and x[0]["id"] not in FLAGGED]
@@ -148,6 +174,8 @@ def score(rows, ans):
             res["clean_datasets"] = sorted(clean)
         else:
             res["acc"] = round(100 * float(np.mean(right)), 1)
+            if cov:
+                res["acc_ci"] = acc_ci(right, [x[0].get("pair") or x[0]["id"] for x in recs], n_boot=n_boot)
             cl = [ok for (r, *_), ok in zip(recs, right) if r["id"] not in FLAGGED]
             if len(cl) < len(right):
                 res["acc_clean"] = round(100 * float(np.mean(cl)), 1)
@@ -167,28 +195,63 @@ def score(rows, ans):
                 f1.append(0.0 if tp == 0 else 2 * tp / (sum(pp == c for pp in pred) + sum(gg == c for gg in gold)))
             res["macro_f1"] = round(100 * float(np.mean(f1)), 1)
             ok_recs = [x for x in recs if x[3]]
-            res["irrelevant_auroc"] = round(auroc([x[4] == "unrelated" for x in ok_recs],
-                                                  [x[2][x[1].index("unrelated")] for x in ok_recs]), 3)
+            y = np.array([x[4] == "unrelated" for x in ok_recs])
+            u = np.array([x[2][x[1].index("unrelated")] for x in ok_recs])
+            res["irrelevant_auroc"] = round(auroc(y, u), 3)
+            if cov:
+                P_, G_ = np.array([str(x) for x in pred]), np.array([str(x) for x in gold])
+                W = boot(range(len(P_)), n_boot=n_boot)
+                f = [2 * (W @ ((P_ == c) & (G_ == c)).astype(np.float32)) /
+                     np.maximum(1, W @ ((P_ == c).astype(np.float32) + (G_ == c))) for c in labs]
+                res["macro_f1_ci"] = interval(100 * np.mean(f, 0))
+                res["irrelevant_auroc_ci"] = interval(wauroc(y, u, boot(range(len(y)), n_boot=n_boot)), 3)
         out[s] = res
+    return out
+
+
+def compare(ka, kb, n_boot):
+    """Paired bootstrap of A - B on the same bench items -> {set: [difference, low, high]}."""
+    out = {}
+    for s in ka:
+        a, b = ka[s], kb.get(s)
+        if b is None or a["id"] != b["id"]:
+            continue
+        one = np.ones((1, len(a["id"])), np.float32)
+        if s == "aggrefact":
+            f = lambda W: wbacc(a["gold"], a["right"], a["ds"], W) - wbacc(a["gold"], b["right"], a["ds"], W)  # noqa: E731
+            W = boot(a["id"], a["ds"], n_boot)
+        else:
+            f, W = (lambda W: 100 * wmean(a["right"] - b["right"], W)), boot(a["group"], n_boot=n_boot)
+        out[s] = [round(float(f(one)[0]), 1), *interval(f(W))]
     return out
 
 
 def main():
     ap = argparse.ArgumentParser()
     add_args(ap)
+    ap.add_argument("--n_boot", type=int, default=N_BOOT)
+    ap.add_argument("--compare", default=None, help="paired differences: 'A,B' or 'A,B;C,D' (system names; A - B)")
     a = ap.parse_args()
     configure(a)
     out = Path(a.out)
     rows = [json.loads(l) for l in open(a.bench)]
-    res = {}
+    res, kept = {}, {}
     for name, label, params, kind in SYSTEMS:
         ans = load_raw(name)
         if ans:
-            res[name] = {"label": label, "params": params, "kind": kind, "sets": score(rows, ans)}
+            kept[name] = {}
+            res[name] = {"label": label, "params": params, "kind": kind, "sets": score(rows, ans, a.n_boot, kept[name])}
+    diffs = []
+    for x in (a.compare.split(";") if a.compare else []):
+        n1, n2 = x.split(",")
+        if n1 not in kept or n2 not in kept:
+            ap.error(f"--compare {x}: no raw answers for one of them")
+        diffs.append({"a": n1, "b": n2, "diff": compare(kept[n1], kept[n2], a.n_boot)})
     out.mkdir(parents=True, exist_ok=True)
     json.dump(res, open(out / "scores.json", "w"), indent=1)
     cols = [("jevbench_easy", "acc"), ("jevbench_original", "acc"), ("jevbench_hard", "acc"), ("jf100", "acc"),
-            ("jf100", "pair_consistency"), ("aggrefact", "bacc_macro"), ("aggrefact", "bacc_macro_clean"),
+            ("jf100", "pair_consistency"), ("aggrefact", "bacc_macro"), ("aggrefact", "bacc_macro_outside_a25"),
+            ("aggrefact", "bacc_macro_clean"),
             ("e0_test", "acc"), ("e0_test", "acc_clean"), ("e0_test", "macro_f1"), ("e0_test", "irrelevant_auroc")]
     md = ["| system | params | " + " | ".join(f"{s} {m}" for s, m in cols) + " | coverage (min) |",
           "|---|---|" + "---|" * (len(cols) + 1)]
@@ -205,6 +268,28 @@ def main():
             per = res[name]["sets"]["aggrefact"]["bacc_per_dataset"]
             if res[name]["sets"]["aggrefact"]["coverage"]:
                 md.append(f"| {res[name]['label']} | " + " | ".join(str(per[d]) for d in ds) + " |")
+    hc = [("jevbench_original", "acc"), ("jevbench_hard", "acc"), ("jf100", "acc"), ("aggrefact", "bacc_macro"),
+          ("aggrefact", "bacc_macro_outside_a25"), ("e0_test", "macro_f1"), ("e0_test", "irrelevant_auroc")]
+    md += ["", "95% bootstrap intervals:", "", "| system | " + " | ".join(f"{s} {m}" for s, m in hc) + " |",
+           "|---|" + "---|" * len(hc)]
+    for name, r in res.items():
+        iv = [r["sets"].get(s, {}).get(m + "_ci") for s, m in hc]
+        md.append(f"| {r['label']} | " + " | ".join(f"{v[0]}–{v[1]}" if v else "—" for v in iv) + " |")
+    cs = ["jevbench_hard", "jf100", "aggrefact", "e0_test"]
+    md += ["", "Calibration of the answers (ECE / Brier / NLL):", "", "| system | " + " | ".join(cs) + " |",
+           "|---|" + "---|" * len(cs)]
+    for name, r in res.items():
+        md.append(f"| {r['label']} | " + " | ".join(
+            " / ".join(str(r["sets"][s][k]) for k in ("ece", "brier", "nll")) if "ece" in r["sets"].get(s, {}) else "—"
+            for s in cs) + " |")
+    if diffs:
+        ss = list(diffs[0]["diff"])
+        md += ["", "Paired differences A − B [95% interval] (accuracy points; AggreFact balanced accuracy):", "",
+               "| A | B | " + " | ".join(ss) + " |", "|---|---|" + "---|" * len(ss)]
+        for d in diffs:
+            md.append(f"| {d['a']} | {d['b']} | " + " | ".join(
+                "{:+} [{}, {}]".format(*d["diff"][s]) if s in d["diff"] else "—" for s in ss) + " |")
+        json.dump(diffs, open(out / "compare.json", "w"), indent=1)
     (out / "scores.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
 

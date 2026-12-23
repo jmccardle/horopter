@@ -15,6 +15,8 @@ is_noul, is_choice, is_score | relation: relevance, stance of the argmax option 
 over options, mean und | evidence (argmax option, state tokens): max/mean SUPPORT, max/mean CONFLICT, share > 0.5 of
 each]; wrong = 1 if argmax != gold (-1 without gold); long = the state is longer than the window.
 Head: P(wrong) = sigmoid(((f - mu) / sd) . w + b); served abstain.p = max(head, p_unrelated).
+fit --objective head (the beta heads) fits the head alone; --objective served fits max(head, p_unrelated), the form that
+is served. --check takes several sets (e.g. a25_test,sharc,conditionalqa,policy): E40 rule sets work as --set inputs.
 """
 import argparse
 import json
@@ -29,11 +31,13 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval"))
 from horopter import runtime  # noqa: E402
 from horopter.abstain import FEATURES  # noqa: E402
 from horopter.model import S_CH, UNREL, unrel_logit  # noqa: E402
 from horopter.packing import batches, state_len, to, typed_pack  # noqa: E402
 import joint_eval as JE  # noqa: E402
+from metrics import auroc, aurc, ece  # noqa: E402
 
 TYPES = ("noul", "choice", "score")
 
@@ -84,6 +88,17 @@ def extract(st, rows, max_blocks, bcfg):
     return out
 
 
+def wire(r):
+    """E40 eval rows name their "set" and give yes/no gold as "true" / "false" strings; policy items keep the state in
+    "prose_state"."""
+    r.setdefault("source", r.get("set") or r.get("domain") or "")
+    if "state" not in r and "prose_state" in r:
+        r["state"] = r["prose_state"]
+    r["gold"] = {k: {"true": True, "false": False}.get(v, v) if r["questions"][k]["type"] == "noul" and isinstance(v, str)
+                 else v for k, v in (r.get("gold") or {}).items()}
+    return r
+
+
 def cmd_features(a):
     torch.backends.cuda.matmul.allow_tf32 = True
     st = runtime.load(a.trunk, adapters=False, abstain_head=False, max_state=a.max_state)
@@ -95,7 +110,7 @@ def cmd_features(a):
     out_dir.mkdir(parents=True, exist_ok=True)
     for spec in a.set:
         name, path = spec.split("=", 1)
-        rows = [json.loads(l) for l in open(path)][: a.limit]
+        rows = [wire(json.loads(l)) for l in open(path)][: a.limit]
         items = JE.items_of(rows, {})
         by = defaultdict(list)
         for it in items:
@@ -128,29 +143,6 @@ class Head(torch.nn.Module):
         return self.net(x)[:, 0]
 
 
-def aurc(score, wrong):
-    o = np.argsort(score, kind="stable")                      # most confident (lowest abstain) first
-    risk = np.cumsum(wrong[o]) / np.arange(1, len(o) + 1)
-    return float(risk.mean())
-
-
-def auroc(y, s):
-    y, s = np.asarray(y, bool), np.asarray(s, float)
-    if y.all() or not y.any():
-        return float("nan")
-    r = np.argsort(np.argsort(s, kind="stable"), kind="stable") + 1
-    return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
-
-
-def ece(p, y, bins=10):
-    e, edges = 0.0, np.linspace(0, 1, bins + 1)
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        m = (p >= lo) & (p < hi if hi < 1 else p <= hi)
-        if m.any():
-            e += m.mean() * abs(p[m].mean() - y[m].mean())
-    return float(e)
-
-
 def load(d, name):
     z = np.load(Path(d) / f"{name}.npz")
     return {k: z[k] for k in z.files}
@@ -164,30 +156,42 @@ def cmd_fit(a):
     torch.manual_seed(0)
     mu, sd = X.mean(0), X.std(0) + 1e-6
     Xt, yt = torch.tensor((X - mu) / sd), torch.tensor(y)
+    U = torch.tensor(1 - X[:, FEATURES.index("relevance")]).clamp(1e-6, 1 - 1e-6)
     m = Head(X.shape[1])
     opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=1e-2)
     for _ in range(a.epochs):
         perm = torch.randperm(len(Xt))
         for i in range(0, len(Xt), 256):
             j = perm[i:i + 256]
-            loss = torch.nn.functional.binary_cross_entropy_with_logits(m(Xt[j]), yt[j])
+            if a.objective == "served":
+                loss = torch.nn.functional.binary_cross_entropy(torch.maximum(torch.sigmoid(m(Xt[j])), U[j]).clamp(1e-6, 1 - 1e-6), yt[j])
+            else:
+                loss = torch.nn.functional.binary_cross_entropy_with_logits(m(Xt[j]), yt[j])
             opt.zero_grad()
             loss.backward()
             opt.step()
     w = m.net.weight.detach().numpy()[0]
     b = float(m.net.bias.detach().numpy()[0])
-    check = None
-    if a.check and (d / f"{a.check}.npz").exists():
-        te = load(d, a.check)
-        head = lambda F: 1 / (1 + np.exp(-(((F - mu) / sd) @ w + b)))   # noqa: E731
+    checks = {}
+    for name in a.check.split(",") if a.check else []:
+        if not (d / f"{name}.npz").exists():
+            print(f"[abstain] check set {name}: no features, skipped", flush=True)
+            continue
+        if name in a.fit.split(","):
+            raise SystemExit(f"--check {name} is also a --fit set")
+        te = load(d, name)
         g = te["wrong"] >= 0
-        s = np.maximum(head(te["f"][g].astype(np.float32)), te["f"][g][:, 8] * -1 + 1)
-        wr = te["wrong"][g].astype(float)
-        check = {"set": a.check, "aurc": round(aurc(s, wr), 4), "auroc": round(auroc(wr, s), 4), "ece": round(ece(s, wr), 4)}
+        F_, wr = te["f"][g].astype(np.float32), te["wrong"][g].astype(float)
+        h = 1 / (1 + np.exp(-(((F_ - mu) / sd) @ w + b)))
+        s = np.maximum(h, 1 - F_[:, FEATURES.index("relevance")])
+        checks[name] = {"n": int(g.sum()), "error_rate": round(float(wr.mean()), 4)}
+        for tag, v in (("served", s), ("head", h)):
+            checks[name][tag] = {"aurc": round(aurc(v, wr), 4), "auroc": round(auroc(wr, v), 4), "ece": round(ece(v, wr), 4)}
+    check = checks or None
     info = json.load(open(d / "info.json")) if (d / "info.json").exists() else {}
     out = {"name": a.name, "features": FEATURES, "mu": mu.tolist(), "sd": sd.tolist(), "w": w.tolist(), "b": b,
            "trunk": info.get("trunk"), "max_state": info.get("max_state"), "n_fit": int(len(y)),
-           "served_form": "abstain = max(head, p_unrelated)", "check": check}
+           "objective": a.objective, "served_form": "abstain = max(head, p_unrelated)", "check": check}
     json.dump(out, open(a.out, "w"), indent=1)
     print(json.dumps(check), flush=True)
 
@@ -208,7 +212,8 @@ def main():
     g = sub.add_parser("fit")
     g.add_argument("--feats", required=True)
     g.add_argument("--fit", default="pool_eval,a25_dev", help="feature sets to fit on")
-    g.add_argument("--check", default="a25_test", help="feature set to check on (never fitted on)")
+    g.add_argument("--check", default="a25_test", help="feature sets to check on, comma list (never fitted on)")
+    g.add_argument("--objective", default="head", choices=["head", "served"])
     g.add_argument("--epochs", type=int, default=30)
     g.add_argument("--name", default="lr_T2")
     g.add_argument("--out", required=True)

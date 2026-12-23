@@ -41,6 +41,7 @@ from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from horopter import runtime  # noqa: E402
+from horopter.losses import free_stance_ce  # noqa: E402
 from horopter.model import REF, SUP, UNREL  # noqa: E402
 from horopter.packing import to, typed_pack  # noqa: E402
 
@@ -235,15 +236,18 @@ def forward(st, batch):
     return out
 
 
-def losses(res, ev_weight, ref_weight=1.0):
+def losses(res, ev_weight, ref_weight=1.0, stance="0"):
     ce, ev = [], []
     for z, rel, es, gold, tgt, offs, q, _ in res:
         k = z.shape[0]
         t = torch.zeros(k, device=z.device)
         t[gold] = 1
         ce.append(-(t * Fn.log_softmax(z.float(), -1)).sum())
-        stance_t = torch.stack([t, 1 - t, torch.zeros_like(t)], -1)          # typed stance targets
-        ce[-1] = ce[-1] + -(stance_t * Fn.log_softmax(rel[:, :UNREL].float(), -1)).sum(-1).mean()
+        if stance == "free":
+            ce[-1] = ce[-1] + free_stance_ce(rel, t).mean()
+        else:
+            stance_t = torch.stack([t, 1 - t, torch.zeros_like(t)], -1)      # typed stance targets
+            ce[-1] = ce[-1] + -(stance_t * Fn.log_softmax(rel[:, :UNREL].float(), -1)).sum(-1).mean()
         L = min(len(offs), es.shape[1])
         for j, (sup, ref) in tgt.items():
             for ch, spans in ((SUP, sup), (REF, ref)):
@@ -268,7 +272,9 @@ def average_precision_score(y, sc):
 @torch.no_grad()
 def evaluate(st, rows, bs=16):
     """Token AP of each supervised (option block, channel) target + answer accuracy. On mixed items also
-    ap_*_on_<label> and ap_support_vs_distractor (supported-clause tokens vs distractor-clause tokens only)."""
+    ap_*_on_<label> and ap_support_vs_distractor (supported-clause tokens vs distractor-clause tokens only).
+    AP is undefined when a channel is supervised as empty (no evidence): those are reported as empty_<channel>_fired
+    (share with any token over 0.5) and empty_<channel>_max (mean of the highest token probability); lower is better."""
     st.model.eval()
     aps, hit = {}, []
     for i in range(0, len(rows), bs):
@@ -278,7 +284,13 @@ def evaluate(st, rows, bs=16):
             valid = [t for t in range(L) if offs[t] is not None and offs[t][1] > offs[t][0]]
             for j, (sup, ref) in tgt.items():
                 for name, ch, spans in (("support", SUP, sup), ("refute", REF, ref)):
+                    if spans is None:
+                        continue
                     if not spans:
+                        if valid:
+                            mx = float(torch.sigmoid(es[j, valid, ch].float()).max())
+                            aps.setdefault(f"empty_{name}_fired", []).append(float(mx > 0.5))
+                            aps.setdefault(f"empty_{name}_max", []).append(mx)
                         continue
                     y = token_mask(offs[:L], spans)[valid]
                     sc = es[j, valid, ch].float().cpu().numpy()
@@ -320,6 +332,8 @@ def main():
     ap.add_argument("--head_lr", type=float, default=3e-4)
     ap.add_argument("--ev_weight", type=float, default=2.0)
     ap.add_argument("--ref_weight", type=float, default=1.0, help="extra weight on the refute (CONFLICT) channel loss")
+    ap.add_argument("--stance_undet", default="0", choices=["0", "free"], help="typed stance targets: 0 = undetermined 0 "
+                    "(beta); free = support vs the rest only, the refute / undetermined split stays the trunk's")
     ap.add_argument("--n_policy", type=int, default=0, help="generated-policy deciding-rule spans (policy_gen seed 2)")
     ap.add_argument("--policy_holdout", default="robot_sop")
     ap.add_argument("--max_state", type=int, default=512)
@@ -389,7 +403,7 @@ def main():
             order = list(range(len(train)))
             rng.shuffle(order)
         batch = [train[order.pop()] for _ in range(min(a.bs, len(order)))]
-        loss, lce, lev = losses(forward(st, batch), a.ev_weight, a.ref_weight)
+        loss, lce, lev = losses(forward(st, batch), a.ev_weight, a.ref_weight, a.stance_undet)
         loss.backward()
         torch.nn.utils.clip_grad_norm_([p for g in groups for p in g["params"]], 1.0)
         opt.step()
