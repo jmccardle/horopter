@@ -195,6 +195,9 @@ class NoulAnswer(Answer):
                    some, higher when neither has much.
     support, refute, undetermined
                    how the state bears on "yes": the values of relation[True]. None on "-strict" model names.
+                   undetermined stays low for yes/no questions with the released models, also when the state does not
+                   give the answer: the model then says refute. Do not use it to detect a missing answer. relevance and
+                   p_wrong catch questions the state has nothing to do with, but not every missing detail.
     """
 
     def __init__(self, question, raw):
