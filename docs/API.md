@@ -28,18 +28,40 @@ The first start downloads the model, about 0.8 GB, plus the adapters named (40 M
 ```python
 import horopter
 from horopter import Noul, Choice, Score
-h = horopter.connect("http://127.0.0.1:8420")       # or horopter.local("jmccardle/horopter-0.4B", device="cpu")
-d = h.decide(state, questions=[
-    Noul("Is a refund allowed?"),                                    # optional: {"true": what yes means, "false": ...}
-    Choice("Which team handles this?", ["billing", "shipping"]),     # or {label: description}
-    Score("How urgent is it?", {"low": "can wait a week", "high": "today"}),       # lowest first; or a list of labels
-], fields={...}, evidence="chosen", reference_date="2026-10-22")
+
+h = horopter.connect("http://127.0.0.1:8420")       # or horopter.local("jmccardle/horopter-0.4B")
+d = h.decide("Refunds within 30 days. The lamp was bought 12 days ago.", {
+    "refund": Noul("Is a refund allowed?"),
+    "team": Choice("Which team handles this?", {"billing": "payments and refunds", "shipping": "delivery and tracking"})})
+d
+# [
+# <NoulAnswer "Is a refund allowed?", yes: 0.92, support: 0.91, refute: 0.08, undetermined: 0.02>
+# <ChoiceAnswer "Which team handles this?", "billing", confidence: 0.92>
+# ]
+d["refund"].noul, d["refund"].p_wrong               # (0.9188, 0.1278)
+d["refund"].relation[True].support                  # 0.91
+```
+
+(That output is from the trunk alone; a server with a router can answer slightly differently.)
+
+How to write each question:
+
+| question | options |
+|---|---|
+| `Noul("Is a refund allowed?")` | none needed; optionally `{True: "what yes means", False: "what no means"}` |
+| `Choice("Which team handles this?", ["billing", "shipping"])` | a list of labels, or `{label: description}` |
+| `Score("How urgent is it?", ["low", "medium", "high"])` | the levels, lowest first: a list of labels, or `{label: description}` |
+
+Everything else a request can carry is a keyword:
+
+```python
+h.decide(state, questions, fields={...}, evidence="chosen", reference_date="2026-10-22")
 h.decide(state, fields={...}, route="clairic")       # route: horopter (default) | systemone | clairic
 h.put_state(state)                                    # optional: encode a state before its questions arrive
 h.models(); h.health()
 ```
 
-**Question objects get answer objects back.** `decide` returns a `Decisions`: iterate over it, or index it by position. Questions can also be a dict, `{"refund": Noul(...)}`, and then `d["refund"]` works; fields are always reachable by name.
+**Question objects get answer objects back.** `decide` returns a `Decisions`: iterate over it, or index it by position. Questions can be a list, or a dict of names as above, and then `d["refund"]` works; fields are always reachable by name.
 
 | object | attributes |
 |---|---|

@@ -18,6 +18,66 @@ The state is encoded once, without seeing any question, and cached. Each questio
 
 Built on [Ettin](https://huggingface.co/jhu-clsp/ettin-encoder-1b) encoders (400M and 1B), from Fight Fire with Fire Robotics.
 
+## Quick start
+
+```bash
+pip install "horopter[torch]"
+```
+
+```python
+import horopter
+from horopter import Noul, Choice, Score
+
+h = horopter.local("jmccardle/horopter-0.4B")      # the model in this process (first use downloads ~0.8 GB)
+decisions = h.decide("The capital of France is Paris", questions=[
+    Noul("is the given answer correct?"),
+    Choice("what subject teaches this?", ["History class", "Science class", "Math class"]),
+    Score("What grade level is this?", ["elementary", "primary", "secondary"])])
+decisions
+# [
+# <NoulAnswer "is the given answer correct?", yes: 0.82, support: 0.95, refute: 0.04, undetermined: 0.01>
+# <ChoiceAnswer "what subject teaches this?", "History class", confidence: 0.87>
+# <ScoreAnswer "What grade level is this?", "elementary": 0.22, "primary": 0.42, "secondary": 0.36>
+# ]
+```
+
+`Noul` is a yes/no question, `Choice` picks one label, and `Score` places the state on an ordered scale, lowest first. The answers come back in the same order:
+
+```python
+yes_no, subject, grade = decisions
+yes_no.noul                  # 0.82: the probability of yes
+subject.choice               # "History class"
+grade.probabilities          # {"elementary": 0.22, "primary": 0.42, "secondary": 0.36}
+for a in decisions:
+    a.p_wrong, a.relation    # the probability that the answer is wrong; how the state bears on each option
+```
+
+Name the questions to look answers up by name, and pass `{label: description}` when a label needs explaining:
+
+```python
+d = h.decide("Refunds within 30 days. The lamp was bought 12 days ago.", {
+    "refund": Noul("Is a refund allowed?"),
+    "team": Choice("Which team handles this?", {"billing": "payments and refunds", "shipping": "delivery and tracking"})})
+d["refund"].noul, d["team"].choice                 # (0.92, "billing")
+```
+
+To use a model on another machine, replace `horopter.local(...)` with `horopter.connect("http://127.0.0.1:8420")`; the rest of the code stays the same. `help(horopter.NoulAnswer)` and the other classes explain every value. Fields, evidence spans and the JSON format: [docs/API.md](docs/API.md#from-python).
+
+### Install options
+
+| install | what you get |
+|---|---|
+| `pip install horopter` | the HTTP client (`horopter.connect`), standard library only: no model, no torch |
+| `pip install "horopter[client]"` | the client with httpx (connection pooling) |
+| `pip install "horopter[torch]"` | the model in your process (`horopter.local`, `horopter.load`) |
+| `pip install "horopter[server]"` | the model plus the HTTP server (`python -m horopter.server`) |
+
+### Server and speed
+
+Server: `python -m horopter.server --model jmccardle/horopter-0.4B --port 8420` (add `--device cpu` on a machine without a GPU). That serves the trunk alone. Add adapters by name, `--adapters evidence,extract`, or route between your own (`--router`); only the adapters named are downloaded. The bundled router and its six family adapters (`--router router`) are a worked example. Train adapters and a router for your own tasks: [docs/ADAPTERS.md](docs/ADAPTERS.md). It speaks Jev's System One format (`/v1/systemone`: typed questions) and Cloudflare's Clairic format (`/v1/clairic`: typed field extraction), with both in one request at `/v1/horopter`. Walkthrough: [docs/API.md](docs/API.md); spec: [docs/openapi.json](docs/openapi.json).
+
+The library and the server pick the fastest path the machine supports: 3–19× faster than the plain path on a GPU, and on a CPU a state asked about again costs only its question tokens. `fast=True` / `--fast` insists on it, `fast=False` / `--no-fast` turns it off. If the state is known before the question, `h.put_state(state)` encodes it ahead of time. `python -m horopter.bench` measures latency, memory and answers on your machine. Measurements, settings and memory are in [docs/FAST_PATH.md](docs/FAST_PATH.md).
+
 ## Status
 
 Beta-3, **2026-11-04**: [horopter-0.4B](https://huggingface.co/jmccardle/horopter-0.4B) (`horopter-0.4b-20261104`) and [horopter-1B](https://huggingface.co/jmccardle/horopter-1B) (`horopter-1b-20261104`). Router + adapters, one pass:
@@ -51,39 +111,6 @@ tests/        parity against the research code; fast path against the release pa
 docs/         release plan, porting notes (docs/PORTING.md), fast path (docs/FAST_PATH.md)
 assets/       theme art (public domain)
 ```
-
-| install | what you get |
-|---|---|
-| `pip install horopter` | the HTTP client (`horopter.connect`), standard library only: no model, no torch |
-| `pip install "horopter[client]"` | the client with httpx (connection pooling) |
-| `pip install "horopter[torch]"` | the model in your process (`horopter.local`, `horopter.load`) |
-| `pip install "horopter[server]"` | the model plus the HTTP server (`python -m horopter.server`) |
-
-The same code runs against a server or a model in your own process, and gets the same answers:
-
-```python
-import horopter
-from horopter import Noul, Choice, Score
-h = horopter.connect("http://127.0.0.1:8420")     # a running server; or:
-h = horopter.local("jmccardle/horopter-0.4B")      # the model in this process (first use downloads ~0.8 GB)
-decisions = h.decide("The capital of France is Paris", questions=[
-    Noul("is the given answer correct?"),
-    Choice("what subject teaches this?", ["History class", "Science class", "Math class"]),
-    Score("What grade level is this?", ["elementary", "primary", "secondary"])])
-decisions
-# [
-# <NoulAnswer "is the given answer correct?", yes: 0.82, support: 0.95, refute: 0.04, undetermined: 0.01>
-# <ChoiceAnswer "what subject teaches this?", "History class", confidence: 0.87>
-# <ScoreAnswer "What grade level is this?", "elementary": 0.22, "primary": 0.42, "secondary": 0.36>
-# ]
-decisions[0].noul, decisions[1].choice, decisions[2].probabilities     # and .p_wrong, .relation, .evidence on each
-```
-
-When a label needs explaining, pass `{label: description}` in place of the list. JSON questions work too and return the JSON body as a dict: [docs/API.md](docs/API.md#from-python).
-
-Server: `python -m horopter.server --model jmccardle/horopter-0.4B --port 8420` (add `--device cpu` on a machine without a GPU). That serves the trunk alone. Add adapters by name, `--adapters evidence,extract`, or route between your own (`--router`); only the adapters named are downloaded. The bundled router and its six family adapters (`--router router`) are a worked example. Train adapters and a router for your own tasks: [docs/ADAPTERS.md](docs/ADAPTERS.md). It speaks Jev's System One format (`/v1/systemone`: typed questions) and Cloudflare's Clairic format (`/v1/clairic`: typed field extraction), with both in one request at `/v1/horopter`. Walkthrough: [docs/API.md](docs/API.md); spec: [docs/openapi.json](docs/openapi.json).
-
-The library and the server pick the fastest path the machine supports: 3–19× faster than the plain path on a GPU, and on a CPU a state asked about again costs only its question tokens. `fast=True` / `--fast` insists on it, `fast=False` / `--no-fast` turns it off. If the state is known before the question, `h.put_state(state)` encodes it ahead of time. `python -m horopter.bench` measures latency, memory and answers on your machine. Measurements, settings and memory are in [docs/FAST_PATH.md](docs/FAST_PATH.md).
 
 ## Credits
 

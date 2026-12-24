@@ -186,6 +186,7 @@ h = horopter.local("jmccardle/horopter-1B", adapters=["evidence", "extract"])
 h = horopter.local("jmccardle/horopter-0.4B", serve="./refunds")
 h = horopter.local("jmccardle/horopter-0.4B", router="base",
                    routes=[("./refunds", "a retail refund or return decision"), ("nli", None)])
+h.decide(state, [horopter.Noul("Is a refund allowed?")])                      # routed; model="horopter-nli" picks one
 ```
 
 With `"horopter": {"debug": true}` in a request, each answer's `horopter.route` shows the chosen adapter, its

@@ -11,7 +11,7 @@ from .answers import (Answer, Choice, ChoiceAnswer, Decisions, Evidence, FieldAn
                       NoulAnswer, Relation, Score, ScoreAnswer)
 from .client import Client, HoropterError, Local  # noqa: F401
 
-__version__ = "0.0.8.dev2"
+__version__ = "0.0.8"
 
 _TORCH = ("abstain", "evidence", "families", "fields", "losses", "model", "packing", "runtime", "quant", "fast",
           "service", "server", "api", "routing")
