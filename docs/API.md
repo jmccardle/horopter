@@ -75,7 +75,7 @@ A `NoulAnswer` prints `noul` as `yes:`, the probability to decide on, and then h
 
 **JSON questions get JSON back**: `questions={"refund": {"type": "noul", ...}}`, or `fields` alone, returns the dicts shown below. `d.raw` is the same body, with usage and timings.
 
-Errors raise `horopter.HoropterError` with `.status` and `.detail`, whether local or remote.
+Errors raise `horopter.HoropterError` with `.status` and `.detail`, whether local or remote. End-to-end Python examples (grounded verification, combined extraction, extract-then-compute, calibrated cascades, and decomposed rule checks): [docs/USE_CASES.md](USE_CASES.md).
 
 ## Routes
 

@@ -61,7 +61,7 @@ d = h.decide("Refunds within 30 days. The lamp was bought 12 days ago.", {
 d["refund"].noul, d["team"].choice                 # (0.92, "billing")
 ```
 
-To use a model on another machine, replace `horopter.local(...)` with `horopter.connect("http://127.0.0.1:8420")`; the rest of the code stays the same. `help(horopter.NoulAnswer)` and the other classes explain every value. Fields, evidence spans and the JSON format: [docs/API.md](docs/API.md#from-python).
+To use a model on another machine, replace `horopter.local(...)` with `horopter.connect("http://127.0.0.1:8420")`; the rest of the code stays the same. `help(horopter.NoulAnswer)` and the other classes explain every value. Fields, evidence spans and the JSON format: [docs/API.md](docs/API.md#from-python); end-to-end patterns (grounded verification, field extraction, extract-then-compute, calibrated cascades, decomposed rule checks): [docs/USE_CASES.md](docs/USE_CASES.md).
 
 ### Install options
 
