@@ -79,7 +79,7 @@ def test_padding_does_not_reach_the_evidence_pool():
     st2[:, 0] = 9.0                                                  # [CLS] and [SEP] are excluded too
     st2[:, 19] = 9.0
     assert (r - m._heads(qp, st2, qt, qm, sm)["rel"]).abs().max() < 1e-5
-    # empty-content state ([CLS] [SEP], S = 2) and negative-everywhere evidence use the null sink without NaNs
+    # empty-content state ([CLS] [SEP], S = 2) and negative-everywhere evidence give weight 0 without NaNs
     sm_empty = torch.zeros(2, 30)
     sm_empty[:, :2] = 1
     r_empty = m._heads(qp, st, qt, qm, sm_empty)["rel"]
@@ -87,6 +87,34 @@ def test_padding_does_not_reach_the_evidence_pool():
     assert (r_empty - m.rel(qp + m.evp_norm(m.evp_proj(torch.zeros(2, 256))))).abs().max() < 1e-5
     ev_neg = torch.full((2, 30, 2), -30.0)
     assert (m._ev_pool(qp, st, ev_neg, sm) - (qp + m.evp_norm(m.evp_proj(torch.zeros(2, 256))))).abs().max() < 1e-5
+
+
+@pytest.mark.parametrize("n", [64, 2000])
+@torch.no_grad()
+def test_evidence_weight_does_not_depend_on_state_length(n):
+    m = build({"ev_pool": "softmax"})
+    ev = torch.full((1, n, 2), -5.0)                                 # typical score of a token that is not evidence
+    assert m._ev_weights(ev, None).sum(1).max() < 0.02               # nothing fires: about no weight
+    ev[0, n // 2, 0] = 4.0                                           # one support token fires
+    w = m._ev_weights(ev, None).sum(1)[0]
+    assert w[0] > 0.95 and w[1] < 0.02                               # full weight on support, still none on refute
+
+
+def test_evidence_weights_have_finite_gradients():
+    m = build({"ev_pool": "softmax"})
+    ev, sm = torch.randn(2, 30, 2, requires_grad=True), torch.ones(2, 30)
+    sm[1, 2:] = 0                                                    # the second state has no content
+    (m._ev_weights(ev, sm) ** 2).sum().backward()
+    assert torch.isfinite(ev.grad).all() and ev.grad[0].abs().sum() > 0 and torch.isfinite(m.evp_sink.grad).all()
+
+
+@torch.no_grad()
+def test_option_attention_needs_option_groups():
+    b = batch(40, Q1)
+    del b["ogrp"]
+    with pytest.raises(KeyError):
+        build({"opt_attn": "top4"})(b)
+    build({})(b)                                                     # the released model does not need them
 
 
 @torch.no_grad()

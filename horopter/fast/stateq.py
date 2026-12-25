@@ -153,7 +153,7 @@ class Split:
 
         gm, lm = qmasks(qb)
         cut = self.m.L - self.m.opt_layers
-        gmo, lmo = qmasks(b.get("ogrp", b["blk"])[0][qsel]) if self.m.opt_layers else (gm, lm)
+        gmo, lmo = qmasks(b["ogrp"][0][qsel]) if self.m.opt_layers else (gm, lm)
         x = self.m.bert.embeddings(input_ids=ids[:, qsel])
         if self.m.lora_gate is not None:
             self.m.lora_gate.mask = None          # every token here is a question token

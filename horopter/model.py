@@ -31,7 +31,7 @@ from transformers import AutoModel
 N_REL = 4
 # optional architecture switches (checkpoint "arch"; {} = the released models)
 #   q_local   "full": in local layers a question token reads the whole state, not the last window // 2 tokens (E69)
-#   ev_pool   "softmax": the relation head also reads evidence-weighted content state summaries + null sink (E70 M1)
+#   ev_pool   "softmax": the relation head also reads evidence-weighted summaries of the state (E70 M1)
 #   q_pool    "attn": learned attention pooling over the question tokens instead of their mean (E70 M2)
 #   opt_attn  "top4" | "all": option blocks of one question attend to each other in the top 4 (or all) layers (E70 M2)
 ARCH = {"q_local": ("full",), "ev_pool": ("softmax",), "q_pool": ("attn",), "opt_attn": ("top4", "all")}
@@ -195,7 +195,7 @@ class HoropterModel(nn.Module):
         if self.opt_layers:
             cut = self.L - self.opt_layers
             h = self._layers(self.bert.layers[:cut], h, b["pos"], g, l)
-            go, lo = masks(b.get("ogrp", b["blk"]), b["pos"], self.window, self.q_full)
+            go, lo = masks(b["ogrp"], b["pos"], self.window, self.q_full)
             h = self._layers(self.bert.layers[cut:], h, b["pos"], go, lo)
         else:
             h = self._layers(self.bert.layers, h, b["pos"], g, l)
@@ -213,16 +213,21 @@ class HoropterModel(nn.Module):
             return (qt * a[..., None]).sum(1)
         return (qt * qm[..., None]).sum(1) / qm.sum(1, keepdim=True)
 
-    def _ev_pool(self, qpool, state, ev_s, s_m):
-        """The question vector plus what its own evidence scores select from content state tokens (support, refute).
-        [CLS], [SEP] and padding are excluded (never evidence-supervised); a null sink lets weights go to 0 when no
-        token fires."""
-        sm = torch.ones(state.shape[:2], device=state.device) if s_m is None else s_m
-        idx = torch.arange(state.shape[1], device=state.device)[None]
+    def _ev_weights(self, ev_s, s_m):
+        """[Nq, Smax, 2] pooling weights over the state (support, refute). Softmax over the content tokens ([CLS], [SEP]
+        and padding are never evidence-supervised, so they are excluded), times a gate in (0, 1) on the strongest one:
+        the weights sum to about 0 when no token fires, however long the state is. (A null-sink slot in the softmax
+        depends on length: hundreds of weak tokens outweigh it.)"""
+        sm = torch.ones(ev_s.shape[:2], device=ev_s.device) if s_m is None else s_m
+        idx = torch.arange(ev_s.shape[1], device=ev_s.device)[None]
         cm = (sm > 0) & (idx > 0) & (idx < (sm > 0).sum(1, keepdim=True) - 1)
-        z = (ev_s[..., :2] * torch.exp(self.evp_logt.float().clamp(-4, 4))).masked_fill(~cm[..., None], float("-inf"))
-        w = torch.cat([z, self.evp_sink.float().expand(z.shape[0], 1, 2)], 1).softmax(1)[:, :-1].to(state.dtype)
-        s = torch.einsum("nsc,nsd->ncd", w, state)
+        z = ev_s[..., :2].float() * torch.exp(self.evp_logt.float().clamp(-4, 4))
+        z = z.masked_fill(~cm[..., None], -1e4)                  # finite: a state without content gets gate 0, not NaN
+        return z.softmax(1) * torch.sigmoid(z.amax(1, keepdim=True) - self.evp_sink.float())
+
+    def _ev_pool(self, qpool, state, ev_s, s_m):
+        """The question vector plus what its own evidence scores select from the content state tokens."""
+        s = torch.einsum("nsc,nsd->ncd", self._ev_weights(ev_s, s_m).to(state.dtype), state)
         f = torch.cat([s[:, 0], s[:, 1], qpool * s[:, 0], qpool * s[:, 1]], -1)
         return qpool + self.evp_norm(self.evp_proj(f))
 

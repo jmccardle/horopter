@@ -185,7 +185,7 @@ class GSplit:
 
         fill(qb, inp["gm"], inp["lm"])
         if self.m.opt_layers:
-            fill(b.get("ogrp", b["blk"])[0][qsel], inp["gmo"], inp["lmo"])
+            fill(b["ogrp"][0][qsel], inp["gmo"], inp["lmo"])
         g.replay()
         T = ids.shape[1]
         row = torch.zeros(T, dtype=torch.long, device=self.dev)
