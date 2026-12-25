@@ -143,17 +143,23 @@ class Split:
         qsel = (blk[S:] > 0).nonzero()[:, 0] + S
         qb, qp = blk[qsel], pos[qsel]
         w = self.m.window
-        same = qb[:, None] == qb[None, :]
         near_q = (qp[:, None] - qp[None, :]).abs() <= w // 2
         to_s = torch.ones(len(qsel), S, dtype=torch.bool, device=qp.device)
         near_s = to_s if self.m.q_full else (qp[:, None] - torch.arange(S, device=qp.device)[None]).abs() <= w // 2
-        gm = torch.cat([to_s, same], 1)[None, None]
-        lm = torch.cat([near_s, same & near_q], 1)[None, None]
+
+        def qmasks(grp):
+            same = grp[:, None] == grp[None, :]
+            return torch.cat([to_s, same], 1)[None, None], torch.cat([near_s, same & near_q], 1)[None, None]
+
+        gm, lm = qmasks(qb)
+        cut = self.m.L - self.m.opt_layers
+        gmo, lmo = qmasks(b.get("ogrp", b["blk"])[0][qsel]) if self.m.opt_layers else (gm, lm)
         x = self.m.bert.embeddings(input_ids=ids[:, qsel])
         if self.m.lora_gate is not None:
             self.m.lora_gate.mask = None          # every token here is a question token
-        for lay, (ks, vs) in zip(self.m.bert.layers, kv):
-            x = self.ql(lay, x, qp[None], ks, vs, gm, lm)
+        for i, (lay, (ks, vs)) in enumerate(zip(self.m.bert.layers, kv)):
+            g_, l_ = (gm, lm) if i < cut else (gmo, lmo)
+            x = self.ql(lay, x, qp[None], ks, vs, g_, l_)
         hq = self.m.bert.final_norm(x)[0]
         # map the flat [B * T] question-token indices of the batch to rows of hq
         T = ids.shape[1]

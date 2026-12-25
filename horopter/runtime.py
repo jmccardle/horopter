@@ -75,7 +75,6 @@ class Student:
         self.lora_params = apply_lora(model.bert, r, gate=model.lora_gate)
         self.model, self.ans = model, ans
         self.col = FastCollator(tok, max_state=max_state, max_q=max_q)
-        self.col.opt_attn = "opt_attn" in model.arch
         self.base_state = self.adapter_state()   # P itself, servable as the "base" adapter
         self.loaded = "base"
         self.bank = {"base": self.base_state}

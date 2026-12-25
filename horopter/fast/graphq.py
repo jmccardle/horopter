@@ -103,11 +103,16 @@ class GSplit:
                "pos": torch.zeros(1, Tp, dtype=torch.long, device=self.dev),
                "gm": torch.zeros(1, 1, Tp, Sp + Tp, dtype=torch.bool, device=self.dev),
                "lm": torch.zeros(1, 1, Tp, Sp + Tp, dtype=torch.bool, device=self.dev)}
+        if m.opt_layers:
+            inp["gmo"] = torch.zeros_like(inp["gm"])
+            inp["lmo"] = torch.zeros_like(inp["lm"])
 
-        def fn(ids, pos, gm, lm):
+        def fn(ids, pos, gm, lm, gmo=None, lmo=None):
+            cut = m.L - m.opt_layers
             x = m.bert.embeddings(input_ids=ids)
             for i, lay in enumerate(m.bert.layers):
-                x = self.ql(lay, x, pos, kvb[i, 0, :, :, :Sp], kvb[i, 1, :, :, :Sp], gm, lm)
+                g_, l_ = (gm, lm) if i < cut or gmo is None else (gmo, lmo)
+                x = self.ql(lay, x, pos, kvb[i, 0, :, :, :Sp], kvb[i, 1, :, :, :Sp], g_, l_)
             return m.bert.final_norm(x)
         return self._capture(key, fn, inp)
 
@@ -164,17 +169,23 @@ class GSplit:
         sp_ = torch.arange(Sp, device=self.dev)
         s_ok = (sp_ < S)[None].expand(n, Sp)
         near_s = s_ok if self.m.q_full else (qp[:, None] - sp_[None]).abs() <= w // 2
-        same = qb[:, None] == qb[None, :]
         near_q = (qp[:, None] - qp[None, :]).abs() <= w // 2
-        gm = torch.zeros(Tp, Sp + Tp, dtype=torch.bool, device=self.dev)
-        lm = torch.zeros_like(gm)
-        gm[:n, :Sp], gm[:n, Sp:Sp + n] = s_ok, same
-        lm[:n, :Sp], lm[:n, Sp:Sp + n] = s_ok & near_s, same & near_q
         pad = torch.arange(n, Tp, device=self.dev)
-        gm[pad, Sp + pad] = True
-        lm[pad, Sp + pad] = True
-        inp["gm"].copy_(gm[None, None])
-        inp["lm"].copy_(lm[None, None])
+
+        def fill(grp, gd, ld):
+            same = grp[:, None] == grp[None, :]
+            gm = torch.zeros(Tp, Sp + Tp, dtype=torch.bool, device=self.dev)
+            lm = torch.zeros_like(gm)
+            gm[:n, :Sp], gm[:n, Sp:Sp + n] = s_ok, same
+            lm[:n, :Sp], lm[:n, Sp:Sp + n] = s_ok & near_s, same & near_q
+            gm[pad, Sp + pad] = True
+            lm[pad, Sp + pad] = True
+            gd.copy_(gm[None, None])
+            ld.copy_(lm[None, None])
+
+        fill(qb, inp["gm"], inp["lm"])
+        if self.m.opt_layers:
+            fill(b.get("ogrp", b["blk"])[0][qsel], inp["gmo"], inp["lmo"])
         g.replay()
         T = ids.shape[1]
         row = torch.zeros(T, dtype=torch.long, device=self.dev)

@@ -9,9 +9,10 @@ from transformers import ModernBertConfig
 from horopter import losses as L
 from horopter.fast import stateq
 from horopter.model import Answer, HoropterModel, LoRAGate, apply_lora, masks
+from horopter.packing import FastCollator, typed_pack
 
-ARCHS = [{}, {"q_local": "full"}, {"ev_pool": "softmax"}, {"q_pool": "attn"}, {"opt_attn": "all"},
-         {"q_local": "full", "ev_pool": "softmax", "q_pool": "attn", "opt_attn": "all"}]
+ARCHS = [{}, {"q_local": "full"}, {"ev_pool": "softmax"}, {"q_pool": "attn"}, {"opt_attn": "top4"},
+         {"opt_attn": "all"}, {"q_local": "full", "ev_pool": "softmax", "q_pool": "attn", "opt_attn": "top4"}]
 
 
 def build(arch, seed=0):
@@ -22,17 +23,18 @@ def build(arch, seed=0):
     return HoropterModel(config=c, arch=arch).eval()
 
 
-def batch(S, blocks, opt_attn=False, seed=1):
-    """One pack: S state tokens, then blocks = [(length, option-group or None)]; a block's tokens depend on its place
-    in the list handed in only through its own seed."""
+def batch(S, blocks, seed=1):
+    """One pack: S state tokens, then blocks = [(length, option-group or None, seed)]; a block's tokens depend on its
+    place in the list handed in only through its own seed."""
     g = torch.Generator().manual_seed(seed)
-    ids, pos, blk = [torch.randint(1, 200, (S,), generator=g)], [torch.arange(S)], [torch.zeros(S, dtype=torch.long)]
+    ids, pos = [torch.randint(1, 200, (S,), generator=g)], [torch.arange(S)]
+    blk, ogrp = [torch.zeros(S, dtype=torch.long)], [torch.zeros(S, dtype=torch.long)]
     rng, o, first = [], S, {}
     for i, (n, grp, sd) in enumerate(blocks, 1):
         ids.append(torch.randint(1, 200, (n,), generator=torch.Generator().manual_seed(sd)))
         pos.append(torch.arange(S, S + n))
-        b = first.setdefault(grp, i) if opt_attn and grp is not None else i
-        blk.append(torch.full((n,), b))
+        blk.append(torch.full((n,), i))
+        ogrp.append(torch.full((n,), first.setdefault(grp, i) if grp is not None else i))
         rng.append((o, n))
         o += n
     M = max(n for _, n in rng)
@@ -40,23 +42,23 @@ def batch(S, blocks, opt_attn=False, seed=1):
     for j, (a, n) in enumerate(rng):
         qt[j, :n], qm[j, :n] = torch.arange(a, a + n), 1
     return {"ids": torch.cat(ids)[None], "pos": torch.cat(pos)[None], "blk": torch.cat(blk)[None],
-            "q_pack": torch.zeros(len(rng), dtype=torch.long), "q_tok": qt, "q_tok_m": qm, "s_tok": torch.zeros(1, S),
-            "s_m": torch.ones(len(rng), S)}
+            "ogrp": torch.cat(ogrp)[None], "q_pack": torch.zeros(len(rng), dtype=torch.long), "q_tok": qt,
+            "q_tok_m": qm, "s_tok": torch.zeros(1, S), "s_m": torch.ones(len(rng), S)}
 
 
 Q1 = [(7, None, 11), (9, "a", 12), (8, "a", 13)]
 Q2 = [(5, None, 21), (6, "b", 22), (6, "b", 23), (10, "b", 24)]
 
 
-@pytest.mark.parametrize("arch", ARCHS, ids=lambda a: "+".join(a) or "released")
+@pytest.mark.parametrize("arch", ARCHS, ids=lambda a: "+".join(f"{k}={v}" for k, v in a.items()) or "released")
 @torch.no_grad()
 def test_cached_equals_full_and_questions_stay_independent(arch):
-    m, oa = build(arch), "opt_attn" in arch
-    full = m(batch(90, Q1 + Q2, oa))
-    alone = m(batch(90, Q1, oa))
+    m = build(arch)
+    full = m(batch(90, Q1 + Q2))
+    alone = m(batch(90, Q1))
     for k in ("rel", "ev_s", "q"):
         assert (full[k][:3] - alone[k]).abs().max() < 5e-5, k        # adding a question changes nothing
-    cached = stateq.Split(m).forward(batch(90, Q1 + Q2, oa))
+    cached = stateq.Split(m).forward(batch(90, Q1 + Q2))
     for k in ("rel", "ev_s", "loc"):
         assert (full[k] - cached[k]).abs().max() < 5e-5, k           # cached state = training path
 
@@ -74,7 +76,74 @@ def test_padding_does_not_reach_the_evidence_pool():
     r = m._heads(qp, st, qt, qm, sm)["rel"]
     st2 = st.clone()
     st2[:, 20:] = 9.0
+    st2[:, 0] = 9.0                                                  # [CLS] and [SEP] are excluded too
+    st2[:, 19] = 9.0
     assert (r - m._heads(qp, st2, qt, qm, sm)["rel"]).abs().max() < 1e-5
+    # empty-content state ([CLS] [SEP], S = 2) and negative-everywhere evidence use the null sink without NaNs
+    sm_empty = torch.zeros(2, 30)
+    sm_empty[:, :2] = 1
+    r_empty = m._heads(qp, st, qt, qm, sm_empty)["rel"]
+    assert torch.isfinite(r_empty).all()
+    assert (r_empty - m.rel(qp + m.evp_norm(m.evp_proj(torch.zeros(2, 256))))).abs().max() < 1e-5
+    ev_neg = torch.full((2, 30, 2), -30.0)
+    assert (m._ev_pool(qp, st, ev_neg, sm) - (qp + m.evp_norm(m.evp_proj(torch.zeros(2, 256))))).abs().max() < 1e-5
+
+
+@torch.no_grad()
+def test_top4_option_attention_binds_clauses_and_compares_siblings():
+    m = build({"opt_attn": "top4"})
+    r1 = m(batch(40, [(7, None, 11), (9, "a", 12), (8, "a", 13)]))["rel"]
+    r2 = m(batch(40, [(7, None, 11), (9, "a", 12), (8, "a", 99)]))["rel"]
+    assert (r1[0] - r2[0]).abs().max() < 5e-5                        # question block ignores option changes
+    assert (r1[1] - r2[1]).abs().max() > 1e-4                        # option 1 sees sibling option 2
+    r_swap = m(batch(40, [(7, None, 11), (8, "a", 13), (9, "a", 12)]))["rel"]
+    assert (r1[1] - r_swap[2]).abs().max() < 5e-5 and (r1[2] - r_swap[1]).abs().max() < 5e-5
+    # clause binding inside one option: early isolated layers keep A+B != A+notB on the shared A tokens
+    S, pref = 20, torch.tensor([10, 11, 12])
+    A, notA, B, notB = torch.tensor([21, 22]), torch.tensor([31, 32]), torch.tensor([41, 42]), torch.tensor([51, 52])
+    opts = [torch.cat([pref, x, y]) for x in (A, notA) for y in (B, notB)]
+    blks = [pref] + opts
+    ids = torch.cat([torch.arange(1, S + 1)] + blks)[None]
+    pos = torch.cat([torch.arange(S)] + [torch.arange(S, S + len(x)) for x in blks])[None]
+    blk = torch.cat([torch.zeros(S, dtype=torch.long)] + [torch.full((len(x),), i) for i, x in enumerate(blks, 1)])[None]
+    ogrp = torch.cat([torch.zeros(S, dtype=torch.long), torch.ones(len(pref), dtype=torch.long)] +
+                     [torch.full((len(x),), 2) for x in opts])[None]
+    M = max(len(x) for x in blks)
+    qt, qm, o = torch.zeros(len(blks), M, dtype=torch.long), torch.zeros(len(blks), M), S
+    for j, x in enumerate(blks):
+        qt[j, :len(x)], qm[j, :len(x)], o = torch.arange(o, o + len(x)), 1, o + len(x)
+    inp = {"ids": ids, "pos": pos, "blk": blk, "ogrp": ogrp, "q_pack": torch.zeros(len(blks), dtype=torch.long),
+           "q_tok": qt, "q_tok_m": qm, "s_tok": torch.zeros(1, S), "s_m": torch.ones(len(blks), S)}
+    qp = m(inp)["q"][1:]
+    assert ((qp[0] + qp[3]) - (qp[1] + qp[2])).abs().max() > 1e-4
+
+
+def test_collator_option_groups_never_collide():
+    class Tok:
+        cls_token_id, sep_token_id, pad_token_id = 1, 2, 0
+        def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+            return {"input_ids": [3 + (ord(w[0]) % 50) for w in text.split()]}
+    col = FastCollator(Tok(), max_state=32, max_q=16)
+    its = [{"qid": "q1", "q": {"type": "noul", "instructions": "holds"}},
+           {"qid": "q2", "q": {"type": "choice", "instructions": "pick", "criteria": {"a": "one", "b": "two", "c": "three"}}},
+           {"qid": "q3", "q": {"type": "score", "instructions": "rate", "criteria": ["low", "high"]}}]
+    pack, groups = typed_pack("alpha beta gamma", its)
+    b = col([pack])
+    S = b["s_tok"].shape[1]
+    q_grps, o_grps = set(), []
+    for g in groups:
+        qb_toks = b["q_tok"][g["qb"], :int(b["q_tok_m"][g["qb"]].sum())]
+        qg = int(b["ogrp"][0, qb_toks[0]])
+        assert qg > 0 and qg not in q_grps
+        q_grps.add(qg)
+        ogs = {int(b["ogrp"][0, b["q_tok"][k, 0]]) for k in g["opts"]}
+        assert len(ogs) == 1
+        o_grps.append(ogs.pop())
+    assert len(set(o_grps)) == len(groups) and not (q_grps & set(o_grps))
+    assert (b["ogrp"][0, :S] == 0).all()
+    p_mm, _ = typed_pack("alpha beta", its, opts=False)
+    b_mm = col([p_mm])
+    assert torch.equal(b_mm["blk"], b_mm["ogrp"])
 
 
 def test_local_mask_reach():
@@ -113,7 +182,7 @@ def test_state_is_adapter_free_with_switches():
     m = build(ARCHS[-1])
     m.lora_gate = LoRAGate()
     ps = apply_lora(m.bert, 4, gate=m.lora_gate)
-    b = batch(50, Q1, True)
+    b = batch(50, Q1)
     x = stateq.Split(m).encode_state(b["ids"][:, :50], "k")[1].clone()
     for p in ps:
         p.add_(torch.randn_like(p) * .1)

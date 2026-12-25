@@ -127,7 +127,6 @@ class Collator:
 
     def __init__(self, tok, max_state=256, max_q=64):
         self.tok, self.ms, self.mq = tok, max_state, max_q
-        self.opt_attn = False     # arch opt_attn: the option blocks of one question share a block id, so they attend
 
     def _state(self, text):
         enc = self.tok(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -153,15 +152,17 @@ class Collator:
         ids = torch.full((B, T), self.tok.pad_token_id)
         pos = torch.zeros((B, T), dtype=torch.long)
         blk = torch.full((B, T), -1)
+        ogrp = torch.full((B, T), -1)
         q_pack, q_ranges, labels, ev_t, ev_m, w_info, s_m, own = [], [], [], [], [], [], [], []
         for b, ((sid, t2w, nw), qq, p) in enumerate(zip(st, qs, packs)):
             S = len(sid)
-            ids[b, :S], pos[b, :S], blk[b, :S] = torch.tensor(sid), torch.arange(S), 0
+            ids[b, :S], pos[b, :S], blk[b, :S], ogrp[b, :S] = torch.tensor(sid), torch.arange(S), 0, 0
             o = S
             for i, (q, qd) in enumerate(zip(qq, p["questions"]), 1):
                 ids[b, o:o + len(q)] = torch.tensor(q)
                 pos[b, o:o + len(q)] = torch.arange(S, S + len(q))
-                blk[b, o:o + len(q)] = qd["opt_of"] + 2 if self.opt_attn and "opt_of" in qd else i
+                blk[b, o:o + len(q)] = i
+                ogrp[b, o:o + len(q)] = qd["opt_of"] + 2 if "opt_of" in qd else i
                 q_pack.append(b)
                 q_ranges.append((b * T + o, len(q), S))
                 labels.append(qd["label"])
@@ -200,9 +201,9 @@ class Collator:
             q_tok[j, :m] = torch.arange(start, start + m)
             q_tok_m[j, :m] = 1
         s_tok = torch.zeros((B, Smax))
-        return {"ids": ids, "pos": pos, "blk": blk, "q_pack": torch.tensor(q_pack), "q_tok": q_tok, "q_tok_m": q_tok_m,
-                "s_tok": s_tok, "labels": torch.tensor(labels), "ev_t": torch.stack(ev_t), "ev_m": torch.stack(ev_m),
-                "s_m": torch.stack(s_m), "own": torch.stack(own), "w_info": w_info}
+        return {"ids": ids, "pos": pos, "blk": blk, "ogrp": ogrp, "q_pack": torch.tensor(q_pack), "q_tok": q_tok,
+                "q_tok_m": q_tok_m, "s_tok": s_tok, "labels": torch.tensor(labels), "ev_t": torch.stack(ev_t),
+                "ev_m": torch.stack(ev_m), "s_m": torch.stack(s_m), "own": torch.stack(own), "w_info": w_info}
 
 
 class FastCollator(Collator):

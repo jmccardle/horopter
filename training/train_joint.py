@@ -368,9 +368,17 @@ def main():
         dry_run(a, typed, roles, conf, ev_packs, col_t, col_r, col_e, (n_t, n_r, n_c, n_e), by_src, out_dir)
         return
     arch = dict(x.split("=") for x in a.arch.split(",") if x)
+    ck0 = torch.load(a.eval_only or a.resume, map_location="cpu", weights_only=False) if (a.eval_only or a.resume) else None
+    if ck0 is not None:
+        ck_arch = ck0.get("arch")
+        if ck_arch is None and isinstance(ck0.get("args"), dict):
+            ck_arch = dict(x.split("=") for x in (ck0["args"].get("arch") or "").split(",") if x)
+        ck_arch = ck_arch or {}
+        if not arch and ck_arch:
+            arch = ck_arch
+        elif arch != ck_arch:
+            raise SystemExit(f"[{a.name}] --arch {arch} != checkpoint arch {ck_arch} ({a.eval_only or a.resume})")
     model = HoropterModel(a.base, chans=CHANS, arch=arch).to(DEV)
-    for c in (col_t, col_r, col_e):
-        c.opt_attn = "opt_attn" in model.arch
     ans = Answer(model.bert.config.hidden_size, a.arm).to(DEV)
     heads = [p for n, p in model.named_parameters() if not n.startswith("bert.")] + list(ans.parameters())
     body = list(model.bert.parameters())
@@ -379,13 +387,12 @@ def main():
                             weight_decay=0.01, fused=True)
     warm = max(1, int(a.warmup * steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / warm, max(0.0, (steps - s) / (steps - warm))))
-    if a.eval_only:   # score a saved checkpoint; same flags as training
-        sd = torch.load(a.eval_only, map_location="cpu", weights_only=False)
-        model.load_state_dict(sd["model"])
-        ans.load_state_dict(sd["answer"])
-        del sd
+    if a.eval_only:   # score a saved checkpoint; arch comes from the checkpoint unless --arch matches
+        model.load_state_dict(ck0["model"])
+        ans.load_state_dict(ck0["answer"])
+        ck0 = None
         kinds = []
-        print(f"[{a.name}] eval only: {a.eval_only}", flush=True)
+        print(f"[{a.name}] eval only: {a.eval_only} (arch={model.arch})", flush=True)
 
     def typed_stream():
         ep = 0
@@ -407,7 +414,8 @@ def main():
     curve, t0, acc = [], time.time(), defaultdict(list)
     start = 0
     if a.resume:   # weights, optimiser and schedule from the checkpoint; the data streams are replayed to its step
-        ck0 = torch.load(a.resume, map_location="cpu", weights_only=False)
+        if ck0 is None:
+            ck0 = torch.load(a.resume, map_location="cpu", weights_only=False)
         model.load_state_dict(ck0["model"])
         ans.load_state_dict(ck0["answer"])
         if ck0["opt"] is not None:
@@ -458,7 +466,7 @@ def main():
         d.mkdir(parents=True, exist_ok=True)
         t = time.time()
         state = to_cpu({"step": step, "sec": round(time.time() - t0), "model": model.state_dict(),
-                        "answer": ans.state_dict(), "opt": opt.state_dict() if a.save_opt else None,
+                        "answer": ans.state_dict(), "arch": model.arch, "opt": opt.state_dict() if a.save_opt else None,
                         "sched": sched.state_dict(), "rng": rng.getstate(), "torch_rng": torch.get_rng_state(),
                         "cuda_rng": torch.cuda.get_rng_state_all() if DEV == "cuda" else None, "curve": curve,
                         "args": vars(a)})

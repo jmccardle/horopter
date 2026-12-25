@@ -31,10 +31,10 @@ from transformers import AutoModel
 N_REL = 4
 # optional architecture switches (checkpoint "arch"; {} = the released models)
 #   q_local   "full": in local layers a question token reads the whole state, not the last window // 2 tokens (E69)
-#   ev_pool   "softmax": the relation head also reads evidence-weighted state summaries (E70 M1)
+#   ev_pool   "softmax": the relation head also reads evidence-weighted content state summaries + null sink (E70 M1)
 #   q_pool    "attn": learned attention pooling over the question tokens instead of their mean (E70 M2)
-#   opt_attn  "all": option blocks of one question attend to each other, in every layer (E70 M2)
-ARCH = {"q_local": ("full",), "ev_pool": ("softmax",), "q_pool": ("attn",), "opt_attn": ("all",)}
+#   opt_attn  "top4" | "all": option blocks of one question attend to each other in the top 4 (or all) layers (E70 M2)
+ARCH = {"q_local": ("full",), "ev_pool": ("softmax",), "q_pool": ("attn",), "opt_attn": ("top4", "all")}
 TYPES = {"noul": 0, "choice": 1, "score": 2}
 SUP, REF, UND, UNREL = 0, 1, 2, 3   # relation logits; also the state channel indices SUPPORT, CONFLICT
 # evidence channels: (name, side, kind, labels); side s = state tokens, q = question tokens
@@ -142,6 +142,8 @@ class HoropterModel(nn.Module):
         self.grad_ckpt = grad_ckpt
         self.arch = check_arch(arch)
         self.q_full = self.arch.get("q_local") == "full"
+        oa = self.arch.get("opt_attn")
+        self.opt_layers = self.L if oa == "all" else min(4, max(1, self.L // 2)) if oa == "top4" else 0
         self.lora_gate, self._qmask = None, None   # question-path LoRA; set by the trainer / runtime
         d = cfg.hidden_size
         self.rel = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, N_REL))
@@ -164,6 +166,7 @@ class HoropterModel(nn.Module):
         if self.arch.get("ev_pool"):
             self.evp_proj, self.evp_norm = nn.Linear(4 * d, d), nn.LayerNorm(d)
             self.evp_logt = nn.Parameter(torch.zeros(2))
+            self.evp_sink = nn.Parameter(torch.zeros(2))
         if self.arch.get("q_pool"):
             self.qp = nn.Linear(d, 1)
             nn.init.zeros_(self.qp.weight)      # starts as the mean
@@ -189,7 +192,14 @@ class HoropterModel(nn.Module):
         if self.lora_gate is not None:
             self._qmask = (b["blk"] > 0)[..., None].to(h.dtype)
         g, l = masks(b["blk"], b["pos"], self.window, self.q_full)
-        h = self.bert.final_norm(self._layers(self.bert.layers, h, b["pos"], g, l))
+        if self.opt_layers:
+            cut = self.L - self.opt_layers
+            h = self._layers(self.bert.layers[:cut], h, b["pos"], g, l)
+            go, lo = masks(b.get("ogrp", b["blk"]), b["pos"], self.window, self.q_full)
+            h = self._layers(self.bert.layers[cut:], h, b["pos"], go, lo)
+        else:
+            h = self._layers(self.bert.layers, h, b["pos"], g, l)
+        h = self.bert.final_norm(h)
         flat = h.reshape(-1, h.shape[-1])
         qt = flat[b["q_tok"]]                                    # [Nq, Mq, d] this question's tokens
         qm = b["q_tok_m"]
@@ -204,9 +214,14 @@ class HoropterModel(nn.Module):
         return (qt * qm[..., None]).sum(1) / qm.sum(1, keepdim=True)
 
     def _ev_pool(self, qpool, state, ev_s, s_m):
-        """The question vector plus what its own evidence scores select from the state (support, refute)."""
-        z = ev_s[..., :2] * torch.exp(self.evp_logt)
-        w = z.masked_fill(s_m[..., None] == 0, -1e4).softmax(1).to(state.dtype)          # [Nq, Smax, 2]
+        """The question vector plus what its own evidence scores select from content state tokens (support, refute).
+        [CLS], [SEP] and padding are excluded (never evidence-supervised); a null sink lets weights go to 0 when no
+        token fires."""
+        sm = torch.ones(state.shape[:2], device=state.device) if s_m is None else s_m
+        idx = torch.arange(state.shape[1], device=state.device)[None]
+        cm = (sm > 0) & (idx > 0) & (idx < (sm > 0).sum(1, keepdim=True) - 1)
+        z = (ev_s[..., :2] * torch.exp(self.evp_logt.float().clamp(-4, 4))).masked_fill(~cm[..., None], float("-inf"))
+        w = torch.cat([z, self.evp_sink.float().expand(z.shape[0], 1, 2)], 1).softmax(1)[:, :-1].to(state.dtype)
         s = torch.einsum("nsc,nsd->ncd", w, state)
         f = torch.cat([s[:, 0], s[:, 1], qpool * s[:, 0], qpool * s[:, 1]], -1)
         return qpool + self.evp_norm(self.evp_proj(f))
