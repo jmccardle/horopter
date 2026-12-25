@@ -216,6 +216,8 @@ class MultiSplit:
         if compile is None:      # follow the graph state's setting (uncompiled, this pass costs ~40% more than graphq's)
             compile = gs is not None and gs.sl is not stateq.state_layer
         assert kmax in KB, f"kmax must be one of {KB}"
+        if set(st.model.arch) - {"q_local"}:
+            raise NotImplementedError(f"the multi-adapter pass has no path for {st.model.arch}; use the graph or cache path")
         self.st, self.m, self.gs, self.kmax = st, st.model, gs, kmax
         if getattr(st.model, "_multisplit", None) is not None:
             raise RuntimeError("one MultiSplit per model: the LoRALinears hold views of its stack buffers)")
@@ -343,7 +345,7 @@ class MultiSplit:
         sp_ = torch.arange(Sp, device=dev)
         s_ok = valid[:, None] & (I["s_m"] > 0)[None]
         p0 = pos[0]
-        near_s = (p0[:, None] - sp_[None]).abs() <= w // 2
+        near_s = s_ok if m.q_full else (p0[:, None] - sp_[None]).abs() <= w // 2
         same = (bid[:, None] == bid[None, :]) & valid[:, None] & valid[None, :]
         near_q = (p0[:, None] - p0[None, :]).abs() <= w // 2
         eye = torch.eye(N, dtype=torch.bool, device=dev)

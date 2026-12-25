@@ -145,8 +145,8 @@ class Split:
         w = self.m.window
         same = qb[:, None] == qb[None, :]
         near_q = (qp[:, None] - qp[None, :]).abs() <= w // 2
-        near_s = (qp[:, None] - torch.arange(S, device=qp.device)[None]).abs() <= w // 2
         to_s = torch.ones(len(qsel), S, dtype=torch.bool, device=qp.device)
+        near_s = to_s if self.m.q_full else (qp[:, None] - torch.arange(S, device=qp.device)[None]).abs() <= w // 2
         gm = torch.cat([to_s, same], 1)[None, None]
         lm = torch.cat([near_s, same & near_q], 1)[None, None]
         x = self.m.bert.embeddings(input_ids=ids[:, qsel])
@@ -161,9 +161,9 @@ class Split:
         row[qsel] = torch.arange(len(qsel), device=ids.device)
         qt = hq[row[b["q_tok"] % T]]
         qm = b["q_tok_m"]
-        qpool = (qt * qm[..., None]).sum(1) / qm.sum(1, keepdim=True)
+        qpool = self.m.pool(qt, qm)
         state = hs.expand(qt.shape[0], -1, -1)
-        return self.m._heads(qpool, state, qt, qm)
+        return self.m._heads(qpool, state, qt, qm, b["s_m"])
 
 
 def install(st, cache_size=4, compile=False, kv_dtype=None):

@@ -49,7 +49,7 @@ def typed_pack(state, its, opts=True):
         if opts:
             texts = option_texts(q)
             g["opts"] = list(range(len(qs), len(qs) + len(texts)))
-            qs += [{"text": f"{instr} Answer: {o}", "label": 0} for o in texts]
+            qs += [{"text": f"{instr} Answer: {o}", "label": 0, "opt_of": g["qb"]} for o in texts]
         groups.append(g)
     return {"state": state, "questions": qs}, groups
 
@@ -127,6 +127,7 @@ class Collator:
 
     def __init__(self, tok, max_state=256, max_q=64):
         self.tok, self.ms, self.mq = tok, max_state, max_q
+        self.opt_attn = False     # arch opt_attn: the option blocks of one question share a block id, so they attend
 
     def _state(self, text):
         enc = self.tok(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -160,7 +161,7 @@ class Collator:
             for i, (q, qd) in enumerate(zip(qq, p["questions"]), 1):
                 ids[b, o:o + len(q)] = torch.tensor(q)
                 pos[b, o:o + len(q)] = torch.arange(S, S + len(q))
-                blk[b, o:o + len(q)] = i
+                blk[b, o:o + len(q)] = qd["opt_of"] + 2 if self.opt_attn and "opt_of" in qd else i
                 q_pack.append(b)
                 q_ranges.append((b * T + o, len(q), S))
                 labels.append(qd["label"])

@@ -163,7 +163,7 @@ class GSplit:
         inp["pos"][0, :n] = qp
         sp_ = torch.arange(Sp, device=self.dev)
         s_ok = (sp_ < S)[None].expand(n, Sp)
-        near_s = (qp[:, None] - sp_[None]).abs() <= w // 2
+        near_s = s_ok if self.m.q_full else (qp[:, None] - sp_[None]).abs() <= w // 2
         same = qb[:, None] == qb[None, :]
         near_q = (qp[:, None] - qp[None, :]).abs() <= w // 2
         gm = torch.zeros(Tp, Sp + Tp, dtype=torch.bool, device=self.dev)
@@ -181,9 +181,9 @@ class GSplit:
         row[qsel] = torch.arange(n, device=self.dev)
         qt = hq[0][row[b["q_tok"] % T]]
         qm = b["q_tok_m"]
-        qpool = (qt * qm[..., None]).sum(1) / qm.sum(1, keepdim=True)
+        qpool = self.m.pool(qt, qm)
         state = self.hs[slot][:, :S].expand(qt.shape[0], -1, -1)
-        return self.m._heads(qpool, state, qt, qm)
+        return self.m._heads(qpool, state, qt, qm, b["s_m"])
 
 
 def install(st, slots=3, compile=True, flex=False):

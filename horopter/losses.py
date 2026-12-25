@@ -26,12 +26,25 @@ def run_typed(model, ans, col, packs, groups, items, device):
     return res, torch.stack(ul)
 
 
-def typed_loss(res, its):
-    """Soft cross-entropy of each item's level logits against its target distribution, averaged over items."""
+def row_weights(ns, alpha):
+    """Question weights for packs of ns[i] questions: 1 / n^alpha each, scaled to mean 1 over the batch. alpha 0 = every
+    question counts the same (the released models), 1 = every pack counts the same."""
+    w = [n ** -alpha for n in ns for _ in range(n)]
+    m = sum(w) / max(len(w), 1)
+    return [x / m for x in w]
+
+
+def typed_loss(res, its, w=None, ordinal=0.0):
+    """Soft cross-entropy of each item's level logits against its target distribution, averaged over items.
+    w: item weights (row_weights). it["w_ans"]: weight of the answer term of one item (0 = its stance only).
+    ordinal: score items use (1 - ordinal) * CE + ordinal * squared distance of the two CDFs (summed over levels)."""
     ls = []
-    for (z, _), it in zip(res, its):
+    for i, ((z, _), it) in enumerate(zip(res, its)):
         t = torch.tensor(it["target"], device=z.device, dtype=torch.float32)
-        ls.append(-(t * F.log_softmax(z, -1)).sum())
+        l = -(t * F.log_softmax(z, -1)).sum()
+        if ordinal and it["type"] == "score":
+            l = (1 - ordinal) * l + ordinal * ((z.softmax(-1).cumsum(-1) - t.cumsum(-1)) ** 2).sum()
+        ls.append(l * (1.0 if w is None else w[i]) * it.get("w_ans", 1.0))
     return torch.stack(ls).mean()
 
 
@@ -41,7 +54,7 @@ def free_stance_ce(rel, t):
     return -(t * lp[:, SUP] + (1 - t) * torch.logsumexp(lp[:, SUP + 1:], -1))
 
 
-def typed_stance_loss(res, its, stance_undet=False):
+def typed_stance_loss(res, its, stance_undet=False, w=None):
     """Stance targets on typed option blocks: support = the answer target t_k, refute = 1 - t_k (single-answer choice
     and complementary noul: the state supporting another option excludes this one), undetermined = 0. Score
     questions are skipped (their levels are not exclusive hypotheses).
@@ -50,12 +63,13 @@ def typed_stance_loss(res, its, stance_undet=False):
     stance_undet = "free": only support vs not-support is supervised (1 - t_k on refute + undetermined together), so
     an adapter keeps the trunk's split between the two instead of being trained to undetermined = 0."""
     ls = []
-    for (_, rel), it in zip(res, its):
+    for i, ((_, rel), it) in enumerate(zip(res, its)):
         if it["type"] == "score":
             continue
+        wi = 1.0 if w is None else w[i]
         t = torch.tensor(it["target"], device=rel.device, dtype=torch.float32)
-        if stance_undet == "free":
-            ls.append(free_stance_ce(rel, t).mean())
+        if stance_undet == "free" or it.get("stance") == "free":
+            ls.append(free_stance_ce(rel, t).mean() * wi)
             continue
         if stance_undet and it.get("stance") is not None:
             tgt = torch.tensor(it["stance"], device=rel.device, dtype=torch.float32)
@@ -64,7 +78,7 @@ def typed_stance_loss(res, its, stance_undet=False):
             tgt = torch.stack([t, (1 - t) * d, (1 - t) * (1 - d)], -1)
         else:
             tgt = torch.stack([t, 1 - t, torch.zeros_like(t)], -1)
-        ls.append(-(tgt * F.log_softmax(rel[:, :UNREL].float(), -1)).sum(-1).mean())
+        ls.append(-(tgt * F.log_softmax(rel[:, :UNREL].float(), -1)).sum(-1).mean() * wi)
     if ls:
         return torch.stack(ls).mean()
     dev = res[0][1].device if res else "cpu"

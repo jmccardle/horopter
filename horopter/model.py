@@ -29,6 +29,12 @@ from torch.utils.checkpoint import checkpoint
 from transformers import AutoModel
 
 N_REL = 4
+# optional architecture switches (checkpoint "arch"; {} = the released models)
+#   q_local   "full": in local layers a question token reads the whole state, not the last window // 2 tokens (E69)
+#   ev_pool   "softmax": the relation head also reads evidence-weighted state summaries (E70 M1)
+#   q_pool    "attn": learned attention pooling over the question tokens instead of their mean (E70 M2)
+#   opt_attn  "all": option blocks of one question attend to each other, in every layer (E70 M2)
+ARCH = {"q_local": ("full",), "ev_pool": ("softmax",), "q_pool": ("attn",), "opt_attn": ("all",)}
 TYPES = {"noul": 0, "choice": 1, "score": 2}
 SUP, REF, UND, UNREL = 0, 1, 2, 3   # relation logits; also the state channel indices SUPPORT, CONFLICT
 # evidence channels: (name, side, kind, labels); side s = state tokens, q = question tokens
@@ -91,10 +97,19 @@ def apply_lora(bert: nn.Module, r: int, alpha: float | None = None, gate: LoRAGa
 
 
 # ---------------------------------------------------------------------------------------------------------- trunk
-def masks(blk, pos, window):
+def check_arch(arch):
+    arch = {k: v for k, v in (arch or {}).items() if v}
+    for k, v in arch.items():
+        if v not in ARCH.get(k, ()):
+            raise ValueError(f"unknown architecture switch {k}={v!r}; known: {ARCH}")
+    return arch
+
+
+def masks(blk, pos, window, q_full=False):
     """Design-B masks. blk/pos [X,T] (blk -1 = pad, 0 = state, >0 = question). A token may attend within its own block,
     and a question token may also attend to the state. Returns bool (global, local) masks [X,1,T,T]; True = may
-    attend; local adds the sliding window (|q - k| <= window // 2)."""
+    attend; local adds the sliding window (|q - k| <= window // 2). A question starts at position S (the state length), so
+    in local layers it reads only the last window // 2 state tokens, unless q_full."""
     r, c = blk[:, :, None], blk[:, None, :]
     valid = (r >= 0) & (c >= 0)
     same = valid & (r == c)
@@ -102,6 +117,8 @@ def masks(blk, pos, window):
     dpos = pos[:, :, None] - pos[:, None, :]
     near = dpos.abs() <= window // 2
     local = allowed & near
+    if q_full:
+        local = local | ((r > 0) & (c == 0))
     eye = torch.eye(blk.shape[1], dtype=torch.bool, device=blk.device)[None]
     return (allowed | eye)[:, None], (local | eye)[:, None]
 
@@ -113,7 +130,7 @@ class HoropterModel(nn.Module):
     config: a transformers config (weights come from a state dict afterwards: inference / export).
     Parameter names (bert.*, rel.*, ms_*, xs_*, qh.*, ...) match the research checkpoints."""
 
-    def __init__(self, base=None, config=None, chans=CHANS, grad_ckpt=True):
+    def __init__(self, base=None, config=None, chans=CHANS, grad_ckpt=True, arch=None):
         super().__init__()
         if config is not None:
             config.reference_compile = False
@@ -123,6 +140,8 @@ class HoropterModel(nn.Module):
         cfg = self.bert.config
         self.L, self.window = cfg.num_hidden_layers, cfg.local_attention
         self.grad_ckpt = grad_ckpt
+        self.arch = check_arch(arch)
+        self.q_full = self.arch.get("q_local") == "full"
         self.lora_gate, self._qmask = None, None   # question-path LoRA; set by the trainer / runtime
         d = cfg.hidden_size
         self.rel = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, N_REL))
@@ -141,6 +160,14 @@ class HoropterModel(nn.Module):
         self.xs_scale = nn.Parameter(torch.full((max(n_extra, 1),), 10.0))
         if self.q_idx:
             self.qh = nn.Sequential(nn.Linear(d, 256), nn.GELU(), nn.Linear(256, len(self.q_idx)))
+        # last, so the parameters above draw the same initial values with and without the switches
+        if self.arch.get("ev_pool"):
+            self.evp_proj, self.evp_norm = nn.Linear(4 * d, d), nn.LayerNorm(d)
+            self.evp_logt = nn.Parameter(torch.zeros(2))
+        if self.arch.get("q_pool"):
+            self.qp = nn.Linear(d, 1)
+            nn.init.zeros_(self.qp.weight)      # starts as the mean
+            nn.init.zeros_(self.qp.bias)
 
     def _layers(self, layers, h, pos, g, l):
         qm = self._qmask if self.lora_gate is not None else None
@@ -161,17 +188,30 @@ class HoropterModel(nn.Module):
         h = self.bert.embeddings(input_ids=b["ids"])
         if self.lora_gate is not None:
             self._qmask = (b["blk"] > 0)[..., None].to(h.dtype)
-        g, l = masks(b["blk"], b["pos"], self.window)
+        g, l = masks(b["blk"], b["pos"], self.window, self.q_full)
         h = self.bert.final_norm(self._layers(self.bert.layers, h, b["pos"], g, l))
         flat = h.reshape(-1, h.shape[-1])
         qt = flat[b["q_tok"]]                                    # [Nq, Mq, d] this question's tokens
         qm = b["q_tok_m"]
-        qpool = (qt * qm[..., None]).sum(1) / qm.sum(1, keepdim=True)
+        qpool = self.pool(qt, qm)
         state = h[b["q_pack"], : b["s_tok"].shape[1]]            # [Nq, Smax, d] (the pack's state, question-blind)
-        return self._heads(qpool, state, qt, qm)
+        return self._heads(qpool, state, qt, qm, b["s_m"])
 
-    def _heads(self, qpool, state, qt, qm):
-        rel = self.rel(qpool)
+    def pool(self, qt, qm):
+        if "q_pool" in self.arch:
+            a = self.qp(qt)[..., 0].float().masked_fill(qm == 0, -1e4).softmax(-1).to(qt.dtype)
+            return (qt * a[..., None]).sum(1)
+        return (qt * qm[..., None]).sum(1) / qm.sum(1, keepdim=True)
+
+    def _ev_pool(self, qpool, state, ev_s, s_m):
+        """The question vector plus what its own evidence scores select from the state (support, refute)."""
+        z = ev_s[..., :2] * torch.exp(self.evp_logt)
+        w = z.masked_fill(s_m[..., None] == 0, -1e4).softmax(1).to(state.dtype)          # [Nq, Smax, 2]
+        s = torch.einsum("nsc,nsd->ncd", w, state)
+        f = torch.cat([s[:, 0], s[:, 1], qpool * s[:, 0], qpool * s[:, 1]], -1)
+        return qpool + self.evp_norm(self.evp_proj(f))
+
+    def _heads(self, qpool, state, qt, qm, s_m=None):
         s = F.normalize(self.ms_s(state), dim=-1)
         q = F.normalize(self.ms_q(qt), dim=-1)
         sim = torch.einsum("nsk,nmk->nsm", s, q).masked_fill(qm[:, None] == 0, -2.0)
@@ -180,7 +220,7 @@ class HoropterModel(nn.Module):
         loc = (self.loc_s(state) * self.loc_q(qpool)[:, None]).sum(-1) / 16
         out["loc"] = loc.float()
         ev = ev + loc
-        out.update(rel=rel.float(), ev=ev.float())               # ev [Nq, Smax] over state token slots
+        out["ev"] = ev.float()                                   # [Nq, Smax] over state token slots
         s_ch = [out["ev"]]
         for k in range(len(self.xs_s)):
             s = F.normalize(self.xs_s[k](state), dim=-1)
@@ -188,6 +228,7 @@ class HoropterModel(nn.Module):
             sim = torch.einsum("nsk,nmk->nsm", s, q).masked_fill(qm[:, None] == 0, -2.0)
             s_ch.append((self.xs_scale[k] * sim.max(-1).values + self.xs_u[k](state)[..., 0] + out["loc"]).float())
         out["ev_s"] = torch.stack(s_ch, -1)                      # [Nq, Smax, Cs]
+        out["rel"] = self.rel(self._ev_pool(qpool, state, out["ev_s"], s_m) if "ev_pool" in self.arch else qpool).float()
         if self.q_idx:
             out["ev_q"] = self.qh(qt).float()                    # [Nq, Mq, Cq]
         return out

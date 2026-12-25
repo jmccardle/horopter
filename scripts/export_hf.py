@@ -68,6 +68,7 @@ def main():
     sd = torch.load(ck, map_location="cpu", weights_only=False)
     tensors = {k: v.contiguous() for k, v in sd["model"].items()}
     tensors.update({f"answer.{k}": v.contiguous() for k, v in sd["answer"].items()})
+    arch = sd.get("arch") or {}
     del sd
     save_file(tensors, str(out / "model.safetensors"), metadata={"format": "pt"})
     dtypes = sorted({str(v.dtype).replace("torch.", "") for v in tensors.values()})
@@ -112,6 +113,7 @@ def main():
         "heads": {"relation": ["support", "refute", "undetermined", "unrelated"][:N_REL],
                   "evidence_head": "maxsim", "loc_head": True, "channels": [list(c[:3]) + [list(c[3])] for c in CHANS],
                   "state_channels": S_CH},
+        **({"arch": arch} if arch else {}),
         "answer": {"arm": "hard", "types": TYPES, "score_mode": "levels"},
         "lora": {"r": a.lora_r, "alpha": 2 * a.lora_r, "gate": "question tokens", "targets": "every nn.Linear in "
                  "the trunk layers"},

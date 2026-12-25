@@ -40,7 +40,7 @@ from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from horopter.losses import roles_loss, run_typed, typed_loss, typed_stance_loss  # noqa: E402
+from horopter.losses import roles_loss, row_weights, run_typed, typed_loss, typed_stance_loss  # noqa: E402
 from horopter.model import CHANS, Answer, HoropterModel  # noqa: E402
 from horopter.packing import (FastCollator, LongRoleCollator, RoleCollator, batches, n_blocks, option_texts,  # noqa: E402
                               options, pack_len, state_len, to, typed_pack)
@@ -92,11 +92,13 @@ def resolve(root, p):
     return p if p.is_absolute() else Path(root) / p
 
 
-def load_prod(prod, root, drop, kept, drows):
+def load_prod(prod, root, drop, kept, drows, noul_free=False):
     """Production data (manifest.json, targets/<pool>.jsonl.gz, lengths/<pool>.json.gz): pool rows referenced by id,
     targets precomputed (stacked committee + gold, stance with the undetermined split, abstention, window flags).
     -> typed [(row, items)] with rows repeated k times, temperatures, evidence packs (gold spans).
-    Pool and evidence paths in the manifest are relative to `root` (the data root)."""
+    Pool and evidence paths in the manifest are relative to `root` (the data root).
+    noul_free: yes/no questions get the "free" stance target unless their target says the undetermined share is known
+    ("ks": 1). "wa" in a target = weight of its answer term (0: the row teaches stance only)."""
     man = json.load(open(prod / "manifest.json"))
     evd = [json.loads(line) for line in gzip.open(resolve(root, man["evidence"]), "rt")]
     ev_ids = {d["id"] for d in evd}
@@ -131,7 +133,8 @@ def load_prod(prod, root, drop, kept, drows):
                     continue
                 its.append({"row": r["id"], "qid": qid, "q": q, "type": q["type"], "src": r["source"],
                             "heldout": r.get("heldout"), "gold": None, "t": {}, "target": np.asarray(t["t"]),
-                            "stance": t.get("st"), "generic": bool(t.get("gq")),
+                            "stance": "free" if noul_free and q["type"] == "noul" and not t.get("ks") else t.get("st"),
+                            **({"w_ans": t["wa"]} if "wa" in t else {}), "generic": bool(t.get("gq")),
                             "topic": d.get("tp") if t.get("tq") else None, "no_rel": bool(t.get("nr"))})
             if not its:
                 continue
@@ -261,6 +264,11 @@ def main():
     ap.add_argument("--stance_undet", type=int, default=0,
                     help="typed stance targets: the precomputed rows, else 1 - t_k split between refute and "
                          "undetermined by determinacy max_k t_k")
+    ap.add_argument("--arch", default="", help="architecture switches, e.g. q_local=full,q_pool=attn (horopter.model.ARCH)")
+    ap.add_argument("--ordinal", type=float, default=0.0, help="score questions: share of the CDF distance in the loss")
+    ap.add_argument("--row_norm", type=float, default=0.0, help="typed losses: weight 1 / (questions in the pack)^x")
+    ap.add_argument("--noul_free", type=int, default=0, help="noul stance: support against the rest, except on targets "
+                    "marked ks (undetermined share known); see load_prod")
     ap.add_argument("--limit", type=int, default=None, help="typed train rows (smoke tests)")
     ap.add_argument("--max_steps", type=int, default=None)
     ap.add_argument("--eval_limit", type=int, default=None)
@@ -315,7 +323,7 @@ def main():
     def kept(state):   # the premise is the state (nli_snli, roles, conflict) or the "Text 1:" line (snli)
         s = state.strip()
         return not dprem or (s not in dprem and s.split("\n")[0].removeprefix("Text 1: ").strip() not in dprem)
-    typed, Ts, ev_packs = load_prod(resolve(root, a.prod), root, drop, kept, drows)
+    typed, Ts, ev_packs = load_prod(resolve(root, a.prod), root, drop, kept, drows, bool(a.noul_free))
     typed = random.Random(a.seed).sample(typed, a.limit) if a.limit else typed   # smoke: a random sample
     by_src = defaultdict(list)
     for r, _ in typed:
@@ -359,7 +367,10 @@ def main():
     if a.dry_run:
         dry_run(a, typed, roles, conf, ev_packs, col_t, col_r, col_e, (n_t, n_r, n_c, n_e), by_src, out_dir)
         return
-    model = HoropterModel(a.base, chans=CHANS).to(DEV)
+    arch = dict(x.split("=") for x in a.arch.split(",") if x)
+    model = HoropterModel(a.base, chans=CHANS, arch=arch).to(DEV)
+    for c in (col_t, col_r, col_e):
+        c.opt_attn = "opt_attn" in model.arch
     ans = Answer(model.bert.config.hidden_size, a.arm).to(DEV)
     heads = [p for n, p in model.named_parameters() if not n.startswith("bert.")] + list(ans.parameters())
     body = list(model.bert.parameters())
@@ -484,9 +495,10 @@ def main():
                 items = [its for _, its in batch] + [its for _, its in mm]
                 res, ul = run_typed(model, ans, col_t, *zip(*pg), items, DEV)
                 flat = [it for _, its in batch for it in its]
-                l_ans = typed_loss(res, flat)
+                rn = row_weights([len(its) for _, its in batch], a.row_norm) if a.row_norm else None
+                l_ans = typed_loss(res, flat, rn, a.ordinal)
                 if a.typed_stance:
-                    l_ans = l_ans + a.typed_stance * typed_stance_loss(res, flat, bool(a.stance_undet))
+                    l_ans = l_ans + a.typed_stance * typed_stance_loss(res, flat, bool(a.stance_undet), rn)
                 y = torch.tensor([0.0] * sum(len(its) for _, its in batch) + [1.0] * sum(len(its) for _, its in mm),
                                  device=DEV)
                 rw = torch.tensor([0.0 if it.get("no_rel") else 1.0 for it in flat] + [1.0] * (len(y) - len(flat)), device=DEV)
@@ -540,7 +552,8 @@ def main():
     torch.cuda.empty_cache() if DEV == "cuda" else None
     out_dir.mkdir(parents=True, exist_ok=True)                    # artifacts are kept by default
     if not a.eval_only:
-        torch.save({"model": {k: v.to(torch.bfloat16) for k, v in model.state_dict().items()}, "answer": ans.state_dict()},
+        torch.save({"model": {k: v.to(torch.bfloat16) for k, v in model.state_dict().items()}, "answer": ans.state_dict(),
+                    "arch": model.arch},
                    out_dir / "model.pt")
 
     res = {"config": vars(a), "temperatures": Ts, "train_rows": len(typed), "steps": steps, "train_sec": train_sec,

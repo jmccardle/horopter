@@ -75,6 +75,7 @@ class Student:
         self.lora_params = apply_lora(model.bert, r, gate=model.lora_gate)
         self.model, self.ans = model, ans
         self.col = FastCollator(tok, max_state=max_state, max_q=max_q)
+        self.col.opt_attn = "opt_attn" in model.arch
         self.base_state = self.adapter_state()   # P itself, servable as the "base" adapter
         self.loaded = "base"
         self.bank = {"base": self.base_state}
@@ -239,12 +240,12 @@ def answer_routed(st, state, qs, route, evidence):
 
 
 # ---------------------------------------------------------------------------------------------------------- loaders
-def build_trunk(base_config, ckpt_model, ckpt_answer, base=None):
+def build_trunk(base_config, ckpt_model, ckpt_answer, base=None, arch=None):
     """(transformers config, model state dict, answer state dict) -> (HoropterModel, Answer), weights loaded.
     base: build the encoder with from_pretrained(base) instead of from the config. The weights are overwritten either
     way; this only replays the research construction (and so its torch RNG stream, which the LoRA A init of a newly
     trained adapter draws from). The adapter trainers use it."""
-    model = HoropterModel(base=base) if base else HoropterModel(config=base_config)
+    model = HoropterModel(base=base, arch=arch) if base else HoropterModel(config=base_config, arch=arch)
     model.load_state_dict(ckpt_model)
     ans = Answer(model.bert.config.hidden_size, "hard")
     ans.load_state_dict(ckpt_answer)
@@ -255,7 +256,7 @@ def load_checkpoint(model_pt, base, max_state=512, max_q=128, r=16, device=None,
     """A training checkpoint (training/train_joint.py: model.pt {"model", "answer"}) -> Student. The base model's
     config and tokenizer come from `base` (a hub id or a local dir); its weights are not needed."""
     sd = torch.load(model_pt, map_location="cpu", weights_only=False)
-    model, ans = build_trunk(AutoConfig.from_pretrained(base), sd["model"], sd["answer"])
+    model, ans = build_trunk(AutoConfig.from_pretrained(base), sd["model"], sd["answer"], arch=sd.get("arch"))
     del sd
     return Student(model, ans, AutoTokenizer.from_pretrained(base), max_state=max_state, max_q=max_q, r=r,
                    device=device, name=run or Path(model_pt).parent.name, run=run or Path(model_pt).parent.name,
@@ -384,7 +385,8 @@ def load(path_or_hub_dir, device=None, adapters=True, abstain_head=True, max_sta
             sd = Q.unpack(sd, f.metadata() or {})
     model_sd = {k: v for k, v in sd.items() if not k.startswith("answer.")}
     ans_sd = {k[len("answer."):]: v for k, v in sd.items() if k.startswith("answer.")}
-    model, ans = build_trunk(base_config_of(cfg), model_sd, ans_sd, cfg["base_model"] if pretrained_init else None)
+    model, ans = build_trunk(base_config_of(cfg), model_sd, ans_sd, cfg["base_model"] if pretrained_init else None,
+                             arch=cfg.get("arch"))
     del sd
     tok_src = path if (path / "tokenizer_config.json").exists() else cfg["base_model"]
     st = Student(model, ans, AutoTokenizer.from_pretrained(str(tok_src)), max_state=max_state or cfg["max_state"],
