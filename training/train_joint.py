@@ -582,10 +582,13 @@ def main():
         print(f"[{a.name}] typed", json.dumps({k: v for k, v in res["typed"].items() if k != "by_source"}),
               json.dumps(res["typed_extras"]), flush=True)
         with open(out_dir / "eval_preds.jsonl", "w") as f:
-            for (it, p, st_, uu), (_, _, _, umm) in zip(P, Pm):
+            um_of = {id(x[0]): x[3] for x in Pm}   # Pm comes back in another batch order: match by item, not position
+            assert len(um_of) == len(Pm) and um_of.keys() <= {id(x[0]) for x in P}
+            for it, p, st_, uu in P:
+                umm = um_of.get(id(it))
                 f.write(json.dumps({"row": it["row"], "qid": it["qid"], "p": [round(float(x), 5) for x in p],
                                     "support": [round(float(x), 5) for x in st_[:, 0]], "p_unrel": round(uu, 5),
-                                    "p_unrel_mismatched": round(umm, 5)}) + "\n")
+                                    "p_unrel_mismatched": None if umm is None else round(umm, 5)}) + "\n")
     if a.long_eval:   # held-out long-state split (whole documents, never trained), at this run's state window
         lrows = [json.loads(l) for f in a.long_eval.split(",") for l in open(resolve(root, f))]
         lrows = random.Random(0).sample(lrows, min(a.eval_limit, len(lrows))) if a.eval_limit else lrows
