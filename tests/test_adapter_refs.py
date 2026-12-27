@@ -85,3 +85,17 @@ def test_a_router_brings_its_own_targets_from_its_repo():
                          "someone/horopter-1B-retail@v1:triage"]
     rt = RT.configure(st, serve=serve, router=router, routes=routes)
     assert rt.targets == {"refunds": "a refund decision", "triage": "which team gets a ticket"}
+
+
+def test_c3_is_optional(tmp_path):
+    """c3 loads from a directory or by name like any adapter, but only when named, and is never a default target."""
+    d = adapter_dir(tmp_path, "adapters/c3", name="c3", p="prod_j1b_b3")
+    assert R.adapter_path(str(d)) == d and R.adapter_path("c3", tmp_path) == d
+    assert "c3" not in F.FAMILIES
+    st = FakeSt({})
+    RT.prepare(st, router="router")
+    assert "c3" not in st.loaded
+    st.ensure("c3")                                                       # loaded: still neither served nor routed to
+    assert RT.configure(st).serve == "base"
+    assert "c3" not in RT.configure(st, router="router").targets
+    assert RT.configure(st, serve="c3").serve == "c3"

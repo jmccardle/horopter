@@ -10,6 +10,7 @@ not a set every deployment needs:
 |---|---|
 | `evidence`, `extract` | general helpers: evidence spans for every answer; typed field extraction |
 | `check2` | a policy checker with an explicit "more information needed" outcome |
+| `c3` (optional, not in the published models yet) | rules applied one step at a time: [below](#c3-rules-one-step-at-a-time) |
 | `router` + `typed`, `nli`, `relation`, `classification`, `knowledge`, `clause` | the example: six task families and the router trained over them |
 
 ## What an adapter is
@@ -144,6 +145,104 @@ python training/train_adapter.py --trunk <the model directory> --name router \
 - When an adapter named `evidence` is loaded, it supplies the evidence spans of every routed or served answer.
 - To use your own, load it under that name: `--adapter evidence=./my_evidence`.
 
+## c3: rules, one step at a time
+
+`c3` is an optional adapter for checking **one rule application per question**: do these facts and this rule give this
+conclusion? Your code keeps the chain of steps; `c3` checks each one. It is never loaded or routed to unless you name it.
+
+**Status.** The `c3` weights are not in the published model repos yet, so `--adapters c3` reports that there is no such
+adapter. Until they are, load it from a directory: `--adapter c3=./c3`. There is one per beta-3 trunk (`"p"` is
+`prod_e400m_b3` for 0.4B, `prod_j1b_b3` for 1B), and each fits only that trunk.
+
+| use `c3` when | don't use it when |
+|---|---|
+| you can write the decision as steps, each with its facts and one rule | you want the whole decision from one question over all the rules: when the rules do decide it, `c3` is no better than `check2` at 1B, 10 points worse at 0.4B, and answers "unknown" about half the time |
+| a missing fact must stop the chain, not be guessed | the questions are general ones: use the trunk, `check2` or your own adapter |
+| you check whether a conversation has answered a follow-up question yet | the answer to the follow-up question has to be inferred from a described scenario: it is worse at that (below) |
+
+### Running the steps
+
+For each step:
+
+1. The state is only that step's facts and its one rule. Facts can be conclusions of earlier steps.
+2. Ask two yes/no questions: the conclusion, and its negation.
+3. Accept the step if the conclusion gets 0.5 or more and the negation gets less than 0.5. Otherwise stop: the chain
+   is not proved. That means "not shown", not "false".
+
+```python
+import horopter
+from horopter import Noul
+
+h = horopter.local("jmccardle/horopter-1B", adapters_from={"c3": "./c3"})      # ./c3: the 1B adapter's directory
+
+def step(facts, rule, conclusion, negation):
+    """One rule application: True if the facts and the rule give the conclusion."""
+    yes, no = h.decide(" ".join([*facts, rule]), [Noul(f"Is it true that {conclusion}?"),
+                                                  Noul(f"Is it true that {negation}?")], model="horopter-c3")
+    return yes.noul >= 0.5 and no.noul < 0.5
+
+def run(facts, steps):
+    """steps: (names of the facts used, rule, conclusion, negation), in order. A conclusion becomes a fact."""
+    known = dict(facts)
+    for used, rule, conclusion, negation in steps:
+        if not step([known[u] for u in used if u in known], rule, conclusion, negation):
+            return f"stopped: not shown that {conclusion}"
+        known[conclusion] = conclusion[0].upper() + conclusion[1:] + "."
+    return f"shown: {conclusion}"
+
+steps = [
+    (["opened", "recent"], "If an item is unopened and was bought recently then it is returnable.",
+     "the lamp is returnable", "the lamp is not returnable"),
+    (["the lamp is returnable", "paid"], "If an item is returnable and was paid by card then it is refunded to the card.",
+     "the lamp is refunded to the card", "the lamp is not refunded to the card"),
+]
+facts = {"opened": "The lamp is unopened.", "recent": "The lamp was bought recently.", "paid": "The lamp was paid by card."}
+run(facts, steps)                       # 'shown: the lamp is refunded to the card'
+del facts["paid"]
+run(facts, steps)                       # 'stopped: not shown that the lamp is refunded to the card'
+```
+
+- **Do arithmetic and dates in code**, and state the result as a fact ("was bought recently"). Given "bought 45 days
+  ago" and a rule for "less than 30 days ago", the 0.4B `c3` still accepted the conclusion (0.89).
+- **You supply the steps.** `c3` does not find which rules to apply, or in what order.
+- On a server: `python -m horopter.server --model jmccardle/horopter-1B --adapter c3=./c3`, then ask for the model
+  `horopter-c3`. Other requests still go to the trunk.
+
+### What it gains and what it costs
+
+E60, held-out test sets, % correct. `base` is the trunk with no adapter.
+
+| gains | 1B base | 1B `check2` | 1B `c3` | 0.4B base | 0.4B `check2` | 0.4B `c3` |
+|---|---|---|---|---|---|---|
+| ProofWriter chains, all rules in the state, 3-way question ¹ | 27.0 | 26.0 | **76.2** | 25.6 | 27.5 | **69.8** |
+| single steps of those chains | 53.6 | 50.5 | **92.4** | 48.6 | 50.8 | **90.1** |
+| ProofWriter chains, one step's facts and rule, yes/no question (the recipe above) ¹ | 57.8 | 58.8 | **99.2** | 30.5 | 33.3 | **97.8** |
+| ConditionalQA yes/no (95 questions) | 73.7 | 72.6 | **87.4** | 67.4 | 67.4 | **74.7** |
+| ShARC follow-up checks (5,745) | 75.7 | 76.2 | **85.2** | 71.5 | 71.3 | **84.7** |
+
+| costs and no gain | 1B base | 1B `check2` | 1B `c3` | 0.4B base | 0.4B `check2` | 0.4B `c3` |
+|---|---|---|---|---|---|---|
+| JevBench original (72 questions) | 79.2 | 81.9 | **73.6** | 63.9 | 66.7 | 65.3 |
+| JF100 (100 questions) | 52 | 48 | 48 | 43 | 41 | **38** |
+| ShARC follow-up checks: answer implied by the scenario, 3-way (976) | 65.6 | 66.0 | **41.3** | 64.2 | 65.2 | **36.5** |
+| ProofWriter in one question, true/false items ¹ | 55.0 | 52.4 | 52.8 | 59.1 | 60.3 | **50.0** |
+| 4-way relation (E0), macro-F1 | 78.9 | 77.8 | 79.9 | 77.3 | 77.4 | **74.4** |
+
+¹ 1,268 true/false questions, 0 to 5 rule steps deep. A chain counts only if every conclusion is accepted and every
+negation rejected. Over all 1,800 questions, including those whose right answer is "unknown", the one-question score
+rises (1B: 45.6 with `check2`, 60.4 with `c3`), because `c3` says "unknown" far more often.
+
+### Limits
+
+- **One training run per size** (one seed). Differences of a few points are within noise. On JevBench, JF100 and
+  ConditionalQA one question is worth 1 to 1.4 points.
+- **ProofWriter is generated from templates, and `c3` trained on its training split.** The test theories are held out,
+  but the wording is the same. Expect less on your own rules, and measure it.
+- **The ProofWriter chains used the correct steps from the dataset.** They measure the checks, not finding a proof.
+- ShARC and ConditionalQA were also in the training data (their training splits). The scores are on their dev splits.
+- **Training data:** ProofWriter, ShARC (CC BY-SA 3.0), ConditionalQA (for NLP research only), generated policies and
+  `check2`'s own data. The ProofWriter release states no licence.
+
 ## Serving
 
 | you want | flags |
@@ -151,6 +250,7 @@ python training/train_adapter.py --trunk <the model directory> --name router \
 | the trunk alone (the default) | none |
 | the general helpers: evidence spans, field extraction | `--adapters evidence,extract` |
 | one adapter, no routing | `--serve REF` |
+| rules checked one step at a time | `--adapter c3=./c3`, model `horopter-c3` |
 | the bundled worked example (router over the six families) | `--router router` (add `--adapters evidence` for its spans) |
 | your router over its own targets | `--router user/repo:router` |
 | a router of your choice over targets of your choice | `--router REF --route REF [DESCRIPTION] --route ...` |
