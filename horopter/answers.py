@@ -161,8 +161,9 @@ class Answer:
                 the state does not discuss, whatever the answer says. Source: the relation head, on the question alone.
     p_wrong     the estimated probability that this answer is wrong; use it as a threshold for asking someone else.
                 Source: the larger of 1 - relevance and a calibrated logistic regression over the probabilities,
-                relation, relevance and evidence scores. It is an estimate from held-out questions: check the threshold
-                on your own data.
+                relation, relevance and evidence scores. If a Choice is answered with an option named like
+                "irrelevant" or "not_applicable" it is the regression alone, since that is the right answer for an
+                unrelated state. It is an estimate from held-out questions: check the threshold on your own data.
     evidence    [Evidence], empty unless decide() was called with evidence="chosen" or "all"
     raw         this answer as JSON
 

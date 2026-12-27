@@ -125,7 +125,7 @@ curl -s localhost:8420/v1/systemone -H 'content-type: application/json' -d '{
 How to read it:
 - **`noul`** is P(yes): 0.94.
 - **`horopter.relation`:** the state supports "true" (0.92) and refutes "false" (0.95). `relevance` 0.9996 says the state is about the question.
-- **`horopter.abstain.p`:** the probability that this answer is wrong, 0.06. Use it as a threshold: above it, ask a human or a bigger model. `reasons.unrelated` is high when the state doesn't bear on the question. If a choice question has an option named like `irrelevant` or `not_applicable`, `reasons.unrelated` is still reported but does not raise `p`: picking that option is then the right answer.
+- **`horopter.abstain.p`:** the probability that this answer is wrong, 0.06. Use it as a threshold: above it, ask a human or a bigger model. `reasons.unrelated` is high when the state doesn't bear on the question. If a choice question is answered with an option named like `irrelevant` or `not_applicable`, `reasons.unrelated` is still reported but does not raise `p`: that is the right answer for an unrelated state.
 - **The top-level `horopter` block:** the model version, a hash of the state (`state_id`) and timings.
 
 ## Step 2: several questions about one state

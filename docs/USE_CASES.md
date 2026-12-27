@@ -1,6 +1,6 @@
 # Use cases
 
-Horopter is strongest as a fast, local atomic verifier and extractor over a cached document. These examples use the 0.0.8 Python API (`horopter.local(...)` or `horopter.connect(...)`).
+Horopter is strongest as a fast, local atomic verifier and extractor over a cached document. These examples use the Python API of 0.0.8 and later (`horopter.local(...)` or `horopter.connect(...)`).
 
 ## 1. Grounded verification with evidence spans
 
@@ -16,7 +16,7 @@ doc = (
     "Warranty coverage lasts 24 months from the purchase date and covers "
     "manufacturing defects. Accidental drop damage is excluded."
 )
-claim = "The warranty covers accidental drops within two years."
+claim = "the warranty covers accidental drops within two years"
 
 d = h.decide(doc, {"supported": Noul(f"Does the text establish that {claim}?")}, evidence="chosen")
 ans = d["supported"]
@@ -40,7 +40,7 @@ h = horopter.local("jmccardle/horopter-0.4B", adapters=["extract"])
 
 invoice = (
     "Invoice INV-2291 from Northwind Supplies. Issued September 2, 2026. "
-    "Payment terms: net 30. Total due: $1,080.00. "
+    "Payment is due within 30 days. Total due: $1,080.00. "
     "Questions? Contact Dana Ruiz at billing@northwind.example."
 )
 
@@ -155,7 +155,8 @@ def decide_with_fallback(state, question, llm_fallback, max_p_wrong=0.20, min_re
 
 q = Choice("Which policy outcome applies?", ["approve", "deny", "escalate"])
 result = decide_with_fallback(
-    "Order #4410 arrived damaged 4 days after delivery. Photos attached.",
+    "Policy: approve refunds for items that arrive damaged if photos are attached. "
+    "Order #4410 arrived damaged. The customer attached photos.",
     q,
     llm_fallback=lambda state, question: "escalate",
 )

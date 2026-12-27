@@ -2,9 +2,9 @@
 """Abstention: 21 scalar features per answered question and the logistic head over them.
 
 Served form: model_uncertainty = the head's P(wrong) from the features; reasons.unrelated = p(unrelated) from the
-question block; abstain.p = max of the two. A choice question that itself offers "irrelevant" / "not applicable" is
-different: there an unrelated state is a reason to pick that option, not a sign of a wrong answer, so abstain.p is
-model_uncertainty alone. Without a head, a placeholder: model_uncertainty = normalised entropy.
+question block; abstain.p = max of the two. The exception is a choice answered with an option like "irrelevant" or
+"not applicable": an unrelated state is then a reason for the answer, not a sign of a wrong one, so abstain.p is
+model_uncertainty alone. If the model picks another option, being unrelated counts as usual. Without a head, a placeholder: model_uncertainty = normalised entropy.
 """
 import json
 import math
@@ -22,9 +22,10 @@ FEATURES = ["top1", "top2", "margin", "entropy_norm", "log_n_opt", "is_noul", "i
 ESCAPE = re.compile(r"\b(irrelevant|unrelated|not[_ ]applicable|n/a|does[_ ]not[_ ]apply|not[_ ]relevant)\b", re.I)
 
 
-def has_escape(q):
-    """Does this choice question have an option that means "this does not apply"? Read from the option names."""
-    return q["type"] == "choice" and any(ESCAPE.search(str(name)) for name in q["criteria"])
+def says_unrelated(q, p):
+    """Is the answer to this choice question an option that means "this does not apply"? Read from the option's name.
+    p = the probabilities in the order of the options."""
+    return q["type"] == "choice" and bool(ESCAPE.search(str(list(q["criteria"])[int(np.argmax(p))])))
 
 
 def features(d, qtype, o, b, g):
@@ -66,7 +67,7 @@ class AbstainHead:
         return 1 / (1 + math.exp(-z))
 
     def served(self, d, escape=False):
-        """d = one answer dict with "f" and "unrel" -> the wire-format abstain block. escape = has_escape(question)."""
+        """d = one answer dict with "f" and "unrel" -> the wire-format abstain block. escape = says_unrelated(question, p)."""
         mu_ = self.p_wrong(d["f"])
         return {"p": round(mu_ if escape else max(mu_, d["unrel"]), 4), "model_uncertainty": round(mu_, 4),
                 "reasons": {"unrelated": round(d["unrel"], 4), "model_uncertainty": round(mu_, 4)}, "evidence": [],
