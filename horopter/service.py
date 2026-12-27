@@ -316,7 +316,7 @@ class Service:
                 p = [float(x) for x in d["p"]]
                 x = {"relation": {nm: {"support": round(float(r[0]), 4), "refute": round(float(r[1]), 4),
                                        "undetermined": round(float(r[2]), 4)} for nm, r in zip(names, d["rel"])},
-                     "abstain": st.abstain(d)}
+                     "abstain": st.abstain(d, q)}
                 x["relation"]["relevance"] = round(1 - d["unrel"], 4)
                 if med is not None:
                     x["score"] = {"median": med}

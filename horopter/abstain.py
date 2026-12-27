@@ -2,10 +2,13 @@
 """Abstention: 21 scalar features per answered question and the logistic head over them.
 
 Served form: model_uncertainty = the head's P(wrong) from the features; reasons.unrelated = p(unrelated) from the
-question block; abstain.p = max of the two. Without a head, a placeholder: model_uncertainty = normalised entropy.
+question block; abstain.p = max of the two. A choice question that itself offers "irrelevant" / "not applicable" is
+different: there an unrelated state is a reason to pick that option, not a sign of a wrong answer, so abstain.p is
+model_uncertainty alone. Without a head, a placeholder: model_uncertainty = normalised entropy.
 """
 import json
 import math
+import re
 
 import numpy as np
 import torch
@@ -15,6 +18,13 @@ from .model import S_CH
 FEATURES = ["top1", "top2", "margin", "entropy_norm", "log_n_opt", "is_noul", "is_choice", "is_score",
             "relevance", "stance_sup", "stance_ref", "stance_und", "max_sup", "max_ref", "mean_und",
             "ev_sup_max", "ev_sup_mean", "ev_ref_max", "ev_ref_mean", "ev_sup_share", "ev_ref_share"]
+
+ESCAPE = re.compile(r"\b(irrelevant|unrelated|not[_ ]applicable|n/a|does[_ ]not[_ ]apply|not[_ ]relevant)\b", re.I)
+
+
+def has_escape(q):
+    """Does this choice question have an option that means "this does not apply"? Read from the option names."""
+    return q["type"] == "choice" and any(ESCAPE.search(str(name)) for name in q["criteria"])
 
 
 def features(d, qtype, o, b, g):
@@ -55,10 +65,10 @@ class AbstainHead:
         z = float(((f - self.mu) / self.sd) @ self.w + self.b)
         return 1 / (1 + math.exp(-z))
 
-    def served(self, d):
-        """d = one answer dict with "f" and "unrel" -> the wire-format abstain block."""
+    def served(self, d, escape=False):
+        """d = one answer dict with "f" and "unrel" -> the wire-format abstain block. escape = has_escape(question)."""
         mu_ = self.p_wrong(d["f"])
-        return {"p": round(max(mu_, d["unrel"]), 4), "model_uncertainty": round(mu_, 4),
+        return {"p": round(mu_ if escape else max(mu_, d["unrel"]), 4), "model_uncertainty": round(mu_, 4),
                 "reasons": {"unrelated": round(d["unrel"], 4), "model_uncertainty": round(mu_, 4)}, "evidence": [],
                 "head": self.name}
 

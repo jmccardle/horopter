@@ -214,9 +214,9 @@ class Student:
 
     spans = staticmethod(E.spans)
 
-    def abstain(self, d):
-        """Wire-format abstain block of one answer dict."""
-        return self.abstain_head.served(d) if self.abstain_head is not None else A.placeholder(d)
+    def abstain(self, d, q=None):
+        """Wire-format abstain block of one answer dict; q = its question (see abstain.has_escape)."""
+        return self.abstain_head.served(d, q is not None and A.has_escape(q)) if self.abstain_head is not None else A.placeholder(d)
 
 
 def answer_routed(st, state, qs, route, evidence):
