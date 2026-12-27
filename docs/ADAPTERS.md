@@ -10,7 +10,7 @@ not a set every deployment needs:
 |---|---|
 | `evidence`, `extract` | general helpers: evidence spans for every answer; typed field extraction |
 | `check2` | a policy checker with an explicit "more information needed" outcome |
-| `c3` (optional, not in the published models yet) | rules applied one step at a time: [below](#c3-rules-one-step-at-a-time) |
+| `c3` (optional) | rules applied one step at a time: [below](#c3-rules-one-step-at-a-time) |
 | `router` + `typed`, `nli`, `relation`, `classification`, `knowledge`, `clause` | the example: six task families and the router trained over them |
 
 ## What an adapter is
@@ -150,9 +150,7 @@ python training/train_adapter.py --trunk <the model directory> --name router \
 `c3` is an optional adapter for checking **one rule application per question**: do these facts and this rule give this
 conclusion? Your code keeps the chain of steps; `c3` checks each one. It is never loaded or routed to unless you name it.
 
-**Status.** The `c3` weights are not in the published model repos yet, so `--adapters c3` reports that there is no such
-adapter. Until they are, load it from a directory: `--adapter c3=./c3`. There is one per beta-3 trunk (`"p"` is
-`prod_e400m_b3` for 0.4B, `prod_j1b_b3` for 1B), and each fits only that trunk.
+Both published models include it: `--adapters c3`, or `adapters=["c3"]` in Python. Each size has its own.
 
 | use `c3` when | don't use it when |
 |---|---|
@@ -173,7 +171,7 @@ For each step:
 import horopter
 from horopter import Noul
 
-h = horopter.local("jmccardle/horopter-1B", adapters_from={"c3": "./c3"})      # ./c3: the 1B adapter's directory
+h = horopter.local("jmccardle/horopter-1B", adapters=["c3"])
 
 def step(facts, rule, conclusion, negation):
     """One rule application: True if the facts and the rule give the conclusion."""
@@ -205,7 +203,7 @@ run(facts, steps)                       # 'stopped: not shown that the lamp is r
 - **Do arithmetic and dates in code**, and state the result as a fact ("was bought recently"). Given "bought 45 days
   ago" and a rule for "less than 30 days ago", the 0.4B `c3` still accepted the conclusion (0.89).
 - **You supply the steps.** `c3` does not find which rules to apply, or in what order.
-- On a server: `python -m horopter.server --model jmccardle/horopter-1B --adapter c3=./c3`, then ask for the model
+- On a server: `python -m horopter.server --model jmccardle/horopter-1B --adapters c3`, then ask for the model
   `horopter-c3`. Other requests still go to the trunk.
 
 ### What it gains and what it costs
@@ -240,8 +238,20 @@ rises (1B: 45.6 with `check2`, 60.4 with `c3`), because `c3` says "unknown" far 
   but the wording is the same. Expect less on your own rules, and measure it.
 - **The ProofWriter chains used the correct steps from the dataset.** They measure the checks, not finding a proof.
 - ShARC and ConditionalQA were also in the training data (their training splits). The scores are on their dev splits.
-- **Training data:** ProofWriter, ShARC (CC BY-SA 3.0), ConditionalQA (for NLP research only), generated policies and
-  `check2`'s own data. The ProofWriter release states no licence.
+- **Training data:** [ProofWriter](https://arxiv.org/abs/2012.13048) (Tafjord, Dalvi Mishra and Clark, 2021), ShARC,
+  ConditionalQA, generated policies and `check2`'s own data.
+
+The step-by-step training data comes from ProofWriter. If you use `c3`, please cite it:
+
+```bibtex
+@inproceedings{tafjord2021proofwriter,
+  title     = {ProofWriter: Generating Implications, Proofs, and Abductive Statements over Natural Language},
+  author    = {Tafjord, Oyvind and Dalvi Mishra, Bhavana and Clark, Peter},
+  booktitle = {Findings of the Association for Computational Linguistics: ACL-IJCNLP 2021},
+  year      = {2021},
+  url       = {https://arxiv.org/abs/2012.13048}
+}
+```
 
 ## Serving
 
@@ -250,7 +260,7 @@ rises (1B: 45.6 with `check2`, 60.4 with `c3`), because `c3` says "unknown" far 
 | the trunk alone (the default) | none |
 | the general helpers: evidence spans, field extraction | `--adapters evidence,extract` |
 | one adapter, no routing | `--serve REF` |
-| rules checked one step at a time | `--adapter c3=./c3`, model `horopter-c3` |
+| rules checked one step at a time | `--adapters c3`, model `horopter-c3` |
 | the bundled worked example (router over the six families) | `--router router` (add `--adapters evidence` for its spans) |
 | your router over its own targets | `--router user/repo:router` |
 | a router of your choice over targets of your choice | `--router REF --route REF [DESCRIPTION] --route ...` |
